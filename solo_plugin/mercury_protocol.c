@@ -65,6 +65,8 @@ typedef struct {
     bool              listening;
     bool              probe_hit;
     bool              activated;
+    bool              connect_pending;
+    int               connect_pending_ticks;
     atomic_bool       ptt_on;
     char              my_call[CALLSIGN_MAX_SIZE];
     char              aliases[CALLSIGN_MAX_SECONDARY][CALLSIGN_MAX_SIZE];
@@ -392,6 +394,10 @@ static void mercury_proto_step(void *state, const double *rx_8k, size_t n_sample
 
     st->activated = true;
     st->probe_hit = false;
+    if (st->connect_pending) {
+        if (arq_session_active() || --st->connect_pending_ticks <= 0)
+            st->connect_pending = false;
+    }
 
     int16_t rx_i16[MERCURY_AUDIO_CHUNK];
     int16_t tx_i16[MERCURY_AUDIO_CHUNK];
@@ -443,6 +449,8 @@ static void mercury_proto_connect(void *state, const char *peer, int cap, int tr
     const char *src = st->my_call[0] ? st->my_call : "NOCALL";
     char ccmd[96];
     snprintf(ccmd, sizeof(ccmd), "CONNECT %s %s", src, peer);
+    st->connect_pending = true;
+    st->connect_pending_ticks = 200; /* 2 s guard while ARQ thread dequeues CONNECT */
     (void)mercury_host_tnc_command(ccmd);
 }
 
@@ -451,6 +459,7 @@ static void mercury_proto_disconnect(void *state)
     MercuryProtoState *st = (MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
+    st->connect_pending = false;
     (void)mercury_host_tnc_command("DISCONNECT");
 }
 
@@ -459,6 +468,7 @@ static void mercury_proto_abort(void *state)
     MercuryProtoState *st = (MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
+    st->connect_pending = false;
     (void)mercury_host_tnc_command("ABORT");
 }
 
@@ -496,7 +506,7 @@ static int mercury_proto_session_state(const void *state)
         return SOLO_PROTO_STATE_DISCONNECTING;
     if (arq_is_link_connected())
         return SOLO_PROTO_STATE_CONNECTED;
-    if (arq_call_in_progress())
+    if (st->connect_pending || arq_call_in_progress())
         return SOLO_PROTO_STATE_CONNECTING;
     return st->listening ? SOLO_PROTO_STATE_LISTEN : SOLO_PROTO_STATE_IDLE;
 }
