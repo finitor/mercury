@@ -508,6 +508,10 @@ static int mercury_proto_session_state(const void *state)
         return SOLO_PROTO_STATE_CONNECTED;
     if (st->connect_pending || arq_call_in_progress())
         return SOLO_PROTO_STATE_CONNECTING;
+    /* When morphed/stepped by ProtocolDispatcher, returning IDLE once the
+     * session ends lets Solo auto-unmorph back to idle watch. */
+    if (st->activated)
+        return SOLO_PROTO_STATE_IDLE;
     return st->listening ? SOLO_PROTO_STATE_LISTEN : SOLO_PROTO_STATE_IDLE;
 }
 
