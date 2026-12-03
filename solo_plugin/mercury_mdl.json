@@ -12,7 +12,7 @@
   },
   "modes": [
     {
-      "id": "0x6810",
+      "id": "0x6010",
       "name": "mercury-datac16",
       "family": "mercury",
       "band": "hf500",
@@ -25,7 +25,7 @@
       "min_snr_db": -10.5
     },
     {
-      "id": "0x6820",
+      "id": "0x6020",
       "name": "mercury-datac3",
       "family": "mercury",
       "band": "hf500",
@@ -38,7 +38,7 @@
       "min_snr_db": -3.0
     },
     {
-      "id": "0x6830",
+      "id": "0x6030",
       "name": "mercury-datac1",
       "family": "mercury",
       "band": "hf2300",
