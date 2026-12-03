@@ -110,6 +110,11 @@ int    tnc_host_command(const char *line);
 void   tnc_host_release(void);
 bool   tnc_host_holds(void);
 size_t tnc_host_arq_read(uint8_t *buf, size_t len);
+/* Optional host callback invoked whenever Mercury emits a TNC control line
+ * (CONNECTED, DISCONNECTED, PENDING, CANCELPENDING, SN, BITRATE, PTT, BUSY).
+ * Used by in-process host wrappers (such as the Solo plugin) when running
+ * without TCP listeners. */
+void   tnc_set_host_event_cb(void (*cb)(const char *line, void *user), void *user);
 /* Something reads the session's received bytes: a TCP data client, or the
  * host holding the TNC. */
 bool   tnc_rx_reader_attached(void);

@@ -306,10 +306,30 @@ static ssize_t send_all(int socket_fd, const uint8_t *buffer, size_t len)
     return total_sent == len ? (ssize_t)total_sent : -1;
 }
 
+static pthread_mutex_t s_host_ev_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*s_host_ev_cb)(const char *line, void *user) = NULL;
+static void *s_host_ev_user = NULL;
+
+void tnc_set_host_event_cb(void (*cb)(const char *line, void *user), void *user)
+{
+    pthread_mutex_lock(&s_host_ev_lock);
+    s_host_ev_cb = cb;
+    s_host_ev_user = user;
+    pthread_mutex_unlock(&s_host_ev_lock);
+}
+
 static int tnc_queue_line(const char *line)
 {
-    if (!line || !atomic_load_explicit(&tnc_txq_open, memory_order_acquire))
+    if (!line)
         return -1;
+    pthread_mutex_lock(&s_host_ev_lock);
+    void (*cb)(const char *, void *) = s_host_ev_cb;
+    void *user = s_host_ev_user;
+    pthread_mutex_unlock(&s_host_ev_lock);
+    if (cb)
+        cb(line, user);
+    if (!atomic_load_explicit(&tnc_txq_open, memory_order_acquire))
+        return cb ? 0 : -1;
     size_t len = strlen(line);
     if (len == 0 || len > TNC_TXQ_SIZE)
         return -1;
@@ -3041,60 +3061,72 @@ int interfaces_init(int arq_tcp_base_port, int broadcast_tcp_port, size_t broadc
     atomic_store(&broadcast_frame_size_cfg, broadcast_frame_size);
     memset(tid_started, 0, sizeof(tid_started));
 
-    /*************** ARQ TCP ports *******************/
     net_set_status(CTL_TCP_PORT, NET_NONE);
     net_set_status(DATA_TCP_PORT, NET_NONE);
-    if (!tnc_txq)
-        tnc_txq = circular_buf_init(tnc_txq_storage, TNC_TXQ_SIZE);
-    atomic_store_explicit(&tnc_txq_open, true, memory_order_release);
     atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
 
-    if (pthread_create(&tid[0], NULL, arq_reactor_thread, (void *)&arq_tcp_base_port_cfg) != 0)
+    /*************** ARQ TCP ports *******************/
+    if (arq_tcp_base_port >= 0)
     {
-        HLOGE("tcp", "Failed to start ARQ reactor thread");
-        dispose_tnc_tx_queue();
-        return EXIT_FAILURE;
-    }
-    tid_started[0] = true;
+        if (!tnc_txq)
+            tnc_txq = circular_buf_init(tnc_txq_storage, TNC_TXQ_SIZE);
+        atomic_store_explicit(&tnc_txq_open, true, memory_order_release);
 
-    /* The reactor opens its two listeners asynchronously.  Wait for both to
-     * reach LISTENING so a bind failure (bad base port, port already in use,
-     * privileged port) is reported here as an init failure, not as a
-     * background mercury_stop that tears the process down *after*
-     * mercury_engine_init() has already returned success — the confusing
-     * "Mercury engine initialised" immediately followed by "Shutting down"
-     * and an alarm-killed shutdown. */
-    int ctl_status  = wait_port_up(CTL_TCP_PORT, 3000);
-    int data_status = wait_port_up(DATA_TCP_PORT, 3000);
-    if (!port_up(ctl_status) || !port_up(data_status))
-    {
-        HLOGE("tcp", "ARQ listeners failed to start (ctl=%d data=%d)",
-              ctl_status, data_status);
-        mercury_stop = true;
-        pthread_join(tid[0], NULL);
-        tid_started[0] = false;
-        dispose_tnc_tx_queue();
-        return EXIT_FAILURE;
-    }
-
-
-    /*************** BROADCAST TCP ports **************/
-    // Create TCP BROADCAST server thread
-    if (pthread_create(&tid[6], NULL, tcp_server_thread, (void *)&broadcast_tcp_port_cfg) != 0)
-    {
-        HLOGE("tcp", "Failed to start broadcast TCP thread");
-        mercury_stop = true;
-        if (tid_started[0])
+        if (pthread_create(&tid[0], NULL, arq_reactor_thread, (void *)&arq_tcp_base_port_cfg) != 0)
         {
+            HLOGE("tcp", "Failed to start ARQ reactor thread");
+            dispose_tnc_tx_queue();
+            return EXIT_FAILURE;
+        }
+        tid_started[0] = true;
+
+        /* The reactor opens its two listeners asynchronously.  Wait for both to
+         * reach LISTENING so a bind failure (bad base port, port already in use,
+         * privileged port) is reported here as an init failure, not as a
+         * background mercury_stop that tears the process down *after*
+         * mercury_engine_init() has already returned success — the confusing
+         * "Mercury engine initialised" immediately followed by "Shutting down"
+         * and an alarm-killed shutdown. */
+        int ctl_status  = wait_port_up(CTL_TCP_PORT, 3000);
+        int data_status = wait_port_up(DATA_TCP_PORT, 3000);
+        if (!port_up(ctl_status) || !port_up(data_status))
+        {
+            HLOGE("tcp", "ARQ listeners failed to start (ctl=%d data=%d)",
+                  ctl_status, data_status);
+            mercury_stop = true;
             pthread_join(tid[0], NULL);
             tid_started[0] = false;
+            dispose_tnc_tx_queue();
+            return EXIT_FAILURE;
         }
-        dispose_tnc_tx_queue();
-        return EXIT_FAILURE;
     }
-    tid_started[6] = true;
+    else
+    {
+        HLOGI("tcp", "ARQ TCP listeners disabled (in-process host mode)");
+    }
 
-    
+    /*************** BROADCAST TCP ports **************/
+    if (broadcast_tcp_port >= 0)
+    {
+        if (pthread_create(&tid[6], NULL, tcp_server_thread, (void *)&broadcast_tcp_port_cfg) != 0)
+        {
+            HLOGE("tcp", "Failed to start broadcast TCP thread");
+            mercury_stop = true;
+            if (tid_started[0])
+            {
+                pthread_join(tid[0], NULL);
+                tid_started[0] = false;
+            }
+            dispose_tnc_tx_queue();
+            return EXIT_FAILURE;
+        }
+        tid_started[6] = true;
+    }
+    else
+    {
+        HLOGI("tcp", "Broadcast TCP listener disabled (in-process host mode)");
+    }
+
     return EXIT_SUCCESS;
 }
 

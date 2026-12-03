@@ -1,0 +1,712 @@
+/* Solo Chameleon protocol plugin module for Mercury (entry symbol: solo_protocol_register).
+ *
+ * Wraps Mercury's full ARQ 2.0 + Carousel + FreeDV OFDM + MFSK engine
+ * (MERCURY_HOST=daemon, host/mercury_host.h) behind Solo's pure-C
+ * SoloProtocolVTable (ABI v1), running in-process with TCP listeners disabled
+ * so Solo owns all radio audio, PTT, and TNC ports.
+ *
+ * Singleton note:
+ *   Mercury's core engine holds process-global state (arq_conn, capture/playback
+ *   rings). One instance per process (matching solo-host / solo-gui / solo-web)
+ *   is enforced cleanly via an atomic active-instance guard.
+ *
+ * Copyright (C) 2026 Rhizomatica
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include <ctype.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "arq.h"
+#include "arq_protocol.h"
+#include "cfg_utils.h"
+#include "freedv_api.h"
+#include "hermes_log.h"
+#include "mercury_engine.h"
+#include "mercury_host.h"
+#include "mercury_ids.h"
+#include "mercury_version.h"
+#include "modem.h"
+#include "modem_mfsk.h"
+#include "solo/protocol_plugin.h"
+#include "tcp_interfaces.h"
+
+#define MERCURY_PROTO_MAGIC    0x4D525052u /* 'MRPR' */
+#define MERCURY_EVT_CAP        32
+#define MERCURY_EVT_LINE_LEN   160
+#define MERCURY_AUDIO_CHUNK    256
+
+static atomic_bool g_mercury_active = false;
+
+static const char kMercuryIconSvg[] =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<rect width='64' height='64' rx='12' fill='#1e293b'/>"
+    "<circle cx='32' cy='32' r='22' fill='none' stroke='#38bdf8' stroke-width='3'/>"
+    "<path d='M16 34 Q24 20 32 34 T48 34' fill='none' stroke='#7dd3fc' stroke-width='3.5' stroke-linecap='round'/>"
+    "<text x='32' y='52' text-anchor='middle' font-family='sans-serif' font-size='11' font-weight='700' fill='#e0f2fe'>Hg</text>"
+    "</svg>";
+
+static const char kMercuryOptionsSchemaJson[] =
+    "["
+    "{\"key\":\"bandwidth_hz\",\"type\":\"enum\",\"values\":[\"500\",\"2300\",\"2750\"],\"default\":\"2300\",\"description\":\"Default Mercury HF channel bandwidth in Hz\"}"
+    "]";
+
+typedef struct {
+    uint32_t          magic;
+    int               base_bw_hz;
+    bool              listening;
+    bool              probe_hit;
+    bool              activated;
+    atomic_bool       ptt_on;
+    char              my_call[CALLSIGN_MAX_SIZE];
+    char              aliases[CALLSIGN_MAX_SECONDARY][CALLSIGN_MAX_SIZE];
+    int               alias_count;
+    char              peer_cache[CALLSIGN_MAX_SIZE];
+    char              submode_cache[32];
+    SoloProtocolLogFn host_log;
+    void             *host_ctx;
+
+    pthread_mutex_t   ev_lock;
+    char              events[MERCURY_EVT_CAP][MERCURY_EVT_LINE_LEN];
+    int               ev_head;
+    int               ev_tail;
+    int               ev_count;
+} MercuryProtoState;
+
+static inline int16_t dbl_to_i16(double s)
+{
+    double v = s * 32768.0;
+    if (v >= 32767.0)
+        return 32767;
+    if (v <= -32768.0)
+        return -32768;
+    return (int16_t)lrint(v);
+}
+
+static void push_event(MercuryProtoState *st, const char *line)
+{
+    if (!st || !line || line[0] == '\0')
+        return;
+    pthread_mutex_lock(&st->ev_lock);
+    if (st->ev_count >= MERCURY_EVT_CAP) {
+        st->ev_head = (st->ev_head + 1) % MERCURY_EVT_CAP;
+        --st->ev_count;
+    }
+    snprintf(st->events[st->ev_tail], MERCURY_EVT_LINE_LEN, "%s", line);
+    st->ev_tail = (st->ev_tail + 1) % MERCURY_EVT_CAP;
+    ++st->ev_count;
+    pthread_mutex_unlock(&st->ev_lock);
+}
+
+static void on_mercury_tnc_event(const char *raw_line, void *user)
+{
+    MercuryProtoState *st = (MercuryProtoState *)user;
+    if (!st || !raw_line)
+        return;
+
+    char clean[MERCURY_EVT_LINE_LEN];
+    snprintf(clean, sizeof(clean), "%s", raw_line);
+    size_t len = strlen(clean);
+    while (len > 0u && (clean[len - 1u] == '\r' || clean[len - 1u] == '\n'))
+        clean[--len] = '\0';
+    if (len == 0u)
+        return;
+
+    if (strncmp(clean, "CONNECTED ", 10) == 0 ||
+        strcmp(clean, "DISCONNECTED") == 0 ||
+        strncmp(clean, "DISCONNECTED ", 13) == 0) {
+        push_event(st, clean);
+    }
+}
+
+static int on_mercury_ptt(bool tx, void *user)
+{
+    MercuryProtoState *st = (MercuryProtoState *)user;
+    if (st)
+        atomic_store(&st->ptt_on, tx);
+    return 0;
+}
+
+static int parse_bw_hz(int hz)
+{
+    if (hz == ARQ_BANDWIDTH_NARROW_HZ ||
+        hz == ARQ_BANDWIDTH_FULL_HZ ||
+        hz == ARQ_BANDWIDTH_TACTICAL_HZ)
+        return hz;
+    return 0;
+}
+
+static void read_manifest_bw(MercuryProtoState *st, const char *json)
+{
+    if (!json)
+        return;
+    const char *p = strstr(json, "\"protocol\"");
+    if (!p)
+        return;
+    const char *end = strchr(p, '}');
+    const char *k = strstr(p, "\"bandwidth_hz\"");
+    if (!k || (end && k > end))
+        return;
+    k += strlen("\"bandwidth_hz\"");
+    while (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r' || *k == ':' || *k == '"')
+        ++k;
+    int hz = parse_bw_hz(atoi(k));
+    if (hz)
+        st->base_bw_hz = hz;
+}
+
+static void apply_bw_cmd(int bw_hz)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "BW%d", bw_hz);
+    (void)mercury_host_tnc_command(cmd);
+}
+
+static void sync_calls(MercuryProtoState *st, const char *call,
+                       const char *const *aliases, size_t n_aliases)
+{
+    if (!st || !call || call[0] == '\0')
+        return;
+
+    char upper_main[CALLSIGN_MAX_SIZE];
+    size_t w = 0u;
+    for (size_t i = 0u; call[i] != '\0' && w + 1u < sizeof(upper_main); ++i) {
+        if (!isspace((unsigned char)call[i]))
+            upper_main[w++] = (char)toupper((unsigned char)call[i]);
+    }
+    upper_main[w] = '\0';
+    if (upper_main[0] == '\0')
+        return;
+
+    int new_count = 0;
+    char new_aliases[CALLSIGN_MAX_SECONDARY][CALLSIGN_MAX_SIZE];
+    memset(new_aliases, 0, sizeof(new_aliases));
+    for (size_t i = 0u; aliases && i < n_aliases && new_count < CALLSIGN_MAX_SECONDARY; ++i) {
+        if (!aliases[i] || aliases[i][0] == '\0')
+            continue;
+        size_t aw = 0u;
+        for (size_t j = 0u; aliases[i][j] != '\0' && aw + 1u < CALLSIGN_MAX_SIZE; ++j) {
+            if (!isspace((unsigned char)aliases[i][j]))
+                new_aliases[new_count][aw++] = (char)toupper((unsigned char)aliases[i][j]);
+        }
+        new_aliases[new_count][aw] = '\0';
+        if (new_aliases[new_count][0] != '\0')
+            ++new_count;
+    }
+
+    bool same = (strcmp(st->my_call, upper_main) == 0 && st->alias_count == new_count);
+    for (int i = 0; same && i < new_count; ++i) {
+        if (strcmp(st->aliases[i], new_aliases[i]) != 0)
+            same = false;
+    }
+    if (same)
+        return;
+
+    snprintf(st->my_call, sizeof(st->my_call), "%s", upper_main);
+    st->alias_count = new_count;
+    for (int i = 0; i < new_count; ++i)
+        snprintf(st->aliases[i], CALLSIGN_MAX_SIZE, "%s", new_aliases[i]);
+
+    char cmd[256];
+    int pos = snprintf(cmd, sizeof(cmd), "MYCALL %s", st->my_call);
+    for (int i = 0; i < st->alias_count && pos > 0 && (size_t)pos < sizeof(cmd) - 2u; ++i) {
+        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos, " %s", st->aliases[i]);
+    }
+    (void)mercury_host_tnc_command(cmd);
+}
+
+static const char *mode_name_short(int mode)
+{
+    switch (mode) {
+    case FREEDV_MODE_DATAC16:   return "mercury-datac16";
+    case FREEDV_MODE_DATAC15:   return "mercury-datac15";
+    case FREEDV_MODE_DATAC4:    return "mercury-datac4";
+    case FREEDV_MODE_DATAC3:    return "mercury-datac3";
+    case FREEDV_MODE_DATAC1:    return "mercury-datac1";
+    case FREEDV_MODE_DATAC17:   return "mercury-datac17";
+    case FREEDV_MODE_QAM16C2:   return "mercury-qam16c2";
+    case FREEDV_MODE_DATAC17W:  return "mercury-datac17w";
+    case FREEDV_MODE_QAM16C2W:  return "mercury-qam16c2w";
+    case FREEDV_MODE_DATAN1:    return "mercury-datan1";
+    case FREEDV_MODE_QAM16N1:   return "mercury-qam16n1";
+    case FREEDV_MODE_QAM16N2:   return "mercury-qam16n2";
+    case MERCURY_MODE_MFSK:     return "mercury-mfsk";
+    case MERCURY_MODE_MFSK_N32: return "mercury-mfsk500";
+    case MERCURY_MODE_MFSK_W2:  return "mercury-mfsk2k";
+    default:                    return "mercury";
+    }
+}
+
+/* --- SoloProtocolVTable callbacks --- */
+
+static size_t mercury_proto_state_size(void)
+{
+    return sizeof(MercuryProtoState);
+}
+
+static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtocolHost *host)
+{
+    if (!state || state_bytes < sizeof(MercuryProtoState))
+        return -1;
+
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_mercury_active, &expected, true))
+        return -2; /* Mercury core is process-singleton */
+
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    memset(st, 0, sizeof(*st));
+    st->magic      = MERCURY_PROTO_MAGIC;
+    st->base_bw_hz = ARQ_BANDWIDTH_FULL_HZ;
+    st->host_log   = host ? host->log : NULL;
+    st->host_ctx   = host ? host->ctx : NULL;
+    pthread_mutex_init(&st->ev_lock, NULL);
+    read_manifest_bw(st, host ? host->mdl_json : NULL);
+
+    mercury_host_radio_ops radio_ops;
+    memset(&radio_ops, 0, sizeof(radio_ops));
+    radio_ops.key  = on_mercury_ptt;
+    radio_ops.user = st;
+    mercury_host_set_radio(&radio_ops);
+    mercury_host_set_ui(NULL);
+    tnc_set_host_event_cb(on_mercury_tnc_event, st);
+
+    mercury_config cfg;
+    cfg_set_defaults(&cfg);
+    cfg.ui_enabled         = false;
+    cfg.waterfall_enabled  = false;
+    cfg.store_enabled      = false;
+    cfg.busy_detect        = false;
+    cfg.arq_tcp_base_port  = -1; /* Solo owns TCP ports */
+    cfg.broadcast_tcp_port = -1;
+    cfg.tx_delay_ms        = 0;  /* Solo's Transmitter owns PTT delay */
+    cfg.verbose            = false;
+    cfg.trace              = false;
+
+    if (mercury_engine_init(&cfg, NULL, NULL, false, FREEDV_MODE_DATAC3, 0) != 0) {
+        tnc_set_host_event_cb(NULL, NULL);
+        mercury_host_set_radio(NULL);
+        pthread_mutex_destroy(&st->ev_lock);
+        st->magic = 0u;
+        atomic_store(&g_mercury_active, false);
+        return -3;
+    }
+
+    apply_bw_cmd(st->base_bw_hz);
+    return 0;
+}
+
+static void mercury_proto_destroy(void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+
+    mercury_host_tnc_release();
+    tnc_set_host_event_cb(NULL, NULL);
+    mercury_request_shutdown();
+    mercury_shutdown();
+    mercury_host_set_radio(NULL);
+    pthread_mutex_destroy(&st->ev_lock);
+    st->magic = 0u;
+    atomic_store(&g_mercury_active, false);
+}
+
+static void mercury_proto_reset_idle_probe(void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    st->probe_hit = false;
+}
+
+static void mercury_proto_probe_idle(void *state, const double *rx_8k, size_t n_samples,
+                                     const char *my_call, const char *const *aliases,
+                                     size_t n_aliases, SoloProtocolProbeResult *out)
+{
+    if (out)
+        memset(out, 0, sizeof(*out));
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !rx_8k || n_samples == 0u)
+        return;
+
+    st->activated = false;
+    sync_calls(st, my_call, aliases, n_aliases);
+    if (!st->listening) {
+        st->listening = true;
+        (void)mercury_host_tnc_command("LISTEN ON");
+    }
+
+    int16_t rx_i16[MERCURY_AUDIO_CHUNK];
+    for (size_t pos = 0u; pos < n_samples; pos += MERCURY_AUDIO_CHUNK) {
+        size_t m = n_samples - pos;
+        if (m > MERCURY_AUDIO_CHUNK)
+            m = MERCURY_AUDIO_CHUNK;
+        for (size_t i = 0u; i < m; ++i)
+            rx_i16[i] = dbl_to_i16(rx_8k[pos + i]);
+        (void)mercury_host_audio_exchange(rx_i16, NULL, m);
+    }
+
+    if (arq_session_active()) {
+        st->probe_hit = true;
+        if (out) {
+            out->crc_verified    = 1;
+            out->addressed_to_me = 1;
+            char my[CALLSIGN_MAX_SIZE], src[CALLSIGN_MAX_SIZE], dst[CALLSIGN_MAX_SIZE];
+            arq_conn_get_calls(my, src, dst, sizeof(my));
+            const char *peer = (src[0] && strcmp(src, my) != 0) ? src : dst;
+            snprintf(out->peer_call, sizeof(out->peer_call), "%s", peer ? peer : "");
+        }
+    }
+}
+
+static void mercury_proto_activate_from_idle(void *state, const double *recent_rx_8k,
+                                             size_t n_samples)
+{
+    (void)recent_rx_8k;
+    (void)n_samples;
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    /* Mercury's RX workers already processed probe_idle audio and decoded the CALL. */
+    st->activated = true;
+    st->probe_hit = false;
+}
+
+static void mercury_proto_step(void *state, const double *rx_8k, size_t n_samples, double *tx_8k)
+{
+    if (!tx_8k)
+        return;
+    for (size_t i = 0u; i < n_samples; ++i)
+        tx_8k[i] = 0.0;
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || n_samples == 0u)
+        return;
+
+    st->activated = true;
+    st->probe_hit = false;
+
+    int16_t rx_i16[MERCURY_AUDIO_CHUNK];
+    int16_t tx_i16[MERCURY_AUDIO_CHUNK];
+    for (size_t pos = 0u; pos < n_samples; pos += MERCURY_AUDIO_CHUNK) {
+        size_t m = n_samples - pos;
+        if (m > MERCURY_AUDIO_CHUNK)
+            m = MERCURY_AUDIO_CHUNK;
+        if (rx_8k) {
+            for (size_t i = 0u; i < m; ++i)
+                rx_i16[i] = dbl_to_i16(rx_8k[pos + i]);
+        }
+        (void)mercury_host_audio_exchange(rx_8k ? rx_i16 : NULL, tx_i16, m);
+        for (size_t i = 0u; i < m; ++i)
+            tx_8k[pos + i] = (double)tx_i16[i] / 32768.0;
+    }
+}
+
+static void mercury_proto_set_call(void *state, const char *call,
+                                   const char *const *aliases, size_t n_aliases)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    sync_calls(st, call, aliases, n_aliases);
+}
+
+static void mercury_proto_listen(void *state, int on)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    st->listening = (on != 0);
+    (void)mercury_host_tnc_command(st->listening ? "LISTEN ON" : "LISTEN OFF");
+}
+
+static void mercury_proto_connect(void *state, const char *peer, int cap, int tries)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !peer || peer[0] == '\0')
+        return;
+
+    int bw = (cap >= 0 && cap <= 1) ? ARQ_BANDWIDTH_NARROW_HZ : st->base_bw_hz;
+    apply_bw_cmd(bw);
+    if (tries > 0) {
+        char rcmd[32];
+        snprintf(rcmd, sizeof(rcmd), "RETRIES %d", tries);
+        (void)mercury_host_tnc_command(rcmd);
+    }
+    const char *src = st->my_call[0] ? st->my_call : "NOCALL";
+    char ccmd[96];
+    snprintf(ccmd, sizeof(ccmd), "CONNECT %s %s", src, peer);
+    (void)mercury_host_tnc_command(ccmd);
+}
+
+static void mercury_proto_disconnect(void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    (void)mercury_host_tnc_command("DISCONNECT");
+}
+
+static void mercury_proto_abort(void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return;
+    (void)mercury_host_tnc_command("ABORT");
+}
+
+static void mercury_proto_write(void *state, const uint8_t *data, size_t len)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !data || len == 0u)
+        return;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > 128u)
+            chunk = 128u;
+        if (arq_submit_tcp_payload(data + pos, chunk) != 0)
+            break;
+        pos += chunk;
+    }
+}
+
+static size_t mercury_proto_read(void *state, uint8_t *out, size_t cap)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out || cap == 0u)
+        return 0u;
+    return mercury_host_arq_read(out, cap);
+}
+
+static int mercury_proto_session_state(const void *state)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return SOLO_PROTO_STATE_IDLE;
+
+    if (arq_goodbye_progress() == 2)
+        return SOLO_PROTO_STATE_DISCONNECTING;
+    if (arq_is_link_connected())
+        return SOLO_PROTO_STATE_CONNECTED;
+    if (arq_call_in_progress())
+        return SOLO_PROTO_STATE_CONNECTING;
+    return st->listening ? SOLO_PROTO_STATE_LISTEN : SOLO_PROTO_STATE_IDLE;
+}
+
+static const char *mercury_proto_peer(const void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return "";
+    char my[CALLSIGN_MAX_SIZE], src[CALLSIGN_MAX_SIZE], dst[CALLSIGN_MAX_SIZE];
+    arq_conn_get_calls(my, src, dst, sizeof(my));
+    const char *peer = "";
+    if (src[0] && strcmp(src, my) != 0)
+        peer = src;
+    else if (dst[0] && strcmp(dst, my) != 0)
+        peer = dst;
+    snprintf(st->peer_cache, sizeof(st->peer_cache), "%s", peer);
+    return st->peer_cache;
+}
+
+static const char *mercury_proto_tx_submode(const void *state)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return NULL;
+    arq_runtime_snapshot_t snap;
+    if (!arq_get_runtime_snapshot(&snap) || !snap.connected)
+        return NULL;
+    int m = (snap.car_tx_mode >= 0) ? snap.car_tx_mode : snap.payload_mode;
+    snprintf(st->submode_cache, sizeof(st->submode_cache), "%s", mode_name_short(m));
+    return st->submode_cache;
+}
+
+static int mercury_proto_channel_busy(const void *state)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return 0;
+    return (modem_channel_busy() || arq_channel_heard()) ? 1 : 0;
+}
+
+static int64_t mercury_proto_buffered_bytes(const void *state)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return 0;
+    int b = arq_buffer_bytes_nowait();
+    return b > 0 ? (int64_t)b : 0;
+}
+
+static int64_t mercury_proto_tx_bytes(const void *state)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return 0;
+    arq_runtime_snapshot_t snap;
+    return arq_get_runtime_snapshot(&snap) ? (int64_t)snap.tx_bytes : 0;
+}
+
+static int64_t mercury_proto_rx_bytes(const void *state)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return 0;
+    arq_runtime_snapshot_t snap;
+    return arq_get_runtime_snapshot(&snap) ? (int64_t)snap.rx_bytes : 0;
+}
+
+static size_t mercury_proto_take_event(void *state, char *out, size_t cap)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out || cap == 0u)
+        return 0u;
+    pthread_mutex_lock(&st->ev_lock);
+    if (st->ev_count == 0) {
+        pthread_mutex_unlock(&st->ev_lock);
+        return 0u;
+    }
+    const char *src = st->events[st->ev_head];
+    size_t n = strlen(src);
+    if (n >= cap)
+        n = cap - 1u;
+    memcpy(out, src, n);
+    out[n] = '\0';
+    st->ev_head = (st->ev_head + 1) % MERCURY_EVT_CAP;
+    --st->ev_count;
+    pthread_mutex_unlock(&st->ev_lock);
+    return n;
+}
+
+static int mercury_proto_session_snr(const void *state, double *snr_out)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !snr_out)
+        return 0;
+    if (!arq_is_link_connected())
+        return 0;
+    *snr_out = (double)tnc_get_last_snr();
+    return 1;
+}
+
+static size_t mercury_proto_list_modes(const void *state, int bw_cap, char *out, size_t cap)
+{
+    (void)state;
+    static const char kNarrow[] =
+        "mercury-mfsk500\nmercury-datac16\nmercury-datac15\nmercury-datac4\n"
+        "mercury-datac3\nmercury-datan1\nmercury-qam16n1\nmercury-qam16n2\n";
+    static const char kWide[] =
+        "mercury-mfsk\nmercury-mfsk2k\nmercury-datac16\nmercury-datac15\n"
+        "mercury-datac4\nmercury-datac3\nmercury-datac1\nmercury-datac17\n"
+        "mercury-qam16c2\nmercury-datac17w\nmercury-qam16c2w\n";
+    const char *src = (bw_cap >= 0 && bw_cap <= 1) ? kNarrow : kWide;
+    size_t len = strlen(src);
+    if (!out || cap == 0u)
+        return len;
+    size_t n = (len < cap - 1u) ? len : (cap - 1u);
+    memcpy(out, src, n);
+    out[n] = '\0';
+    return n;
+}
+
+static int mercury_proto_set_option(void *state, const char *key, const char *value)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !key || !value)
+        return -1;
+    if (strcmp(key, "bandwidth_hz") == 0) {
+        int hz = parse_bw_hz(atoi(value));
+        if (!hz)
+            return -1;
+        st->base_bw_hz = hz;
+        if (!arq_session_active())
+            apply_bw_cmd(hz);
+        return 0;
+    }
+    return -1;
+}
+
+static size_t mercury_proto_get_option(const void *state, const char *key, char *out, size_t cap)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !key)
+        return 0u;
+    if (strcmp(key, "bandwidth_hz") == 0) {
+        char buf[16];
+        int w = snprintf(buf, sizeof(buf), "%d", st->base_bw_hz);
+        if (w <= 0)
+            return 0u;
+        size_t len = (size_t)w;
+        if (!out || cap == 0u)
+            return len;
+        size_t n = (len < cap - 1u) ? len : (cap - 1u);
+        memcpy(out, buf, n);
+        out[n] = '\0';
+        return n;
+    }
+    return 0u;
+}
+
+static const SoloProtocolVTable kMercuryProtoVTable = {
+    SOLO_PROTOCOL_ABI_VERSION,
+    (uint32_t)sizeof(SoloProtocolVTable),
+    MERCURY_SOLO_PROTO_NAME,
+    MERCURY_SOLO_DISPLAY_NAME,
+    MERCURY_VERSION,
+    MERCURY_SOLO_LICENSE,
+    "Rhizomatica Mercury HF OFDM/MFSK adaptive Carousel ARQ modem (500/2300/2750 Hz)",
+    kMercuryIconSvg,
+    SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE,
+    kMercuryOptionsSchemaJson,
+    mercury_proto_state_size,
+    mercury_proto_init,
+    mercury_proto_destroy,
+    mercury_proto_reset_idle_probe,
+    mercury_proto_probe_idle,
+    mercury_proto_activate_from_idle,
+    mercury_proto_step,
+    mercury_proto_set_call,
+    mercury_proto_listen,
+    mercury_proto_connect,
+    mercury_proto_disconnect,
+    mercury_proto_abort,
+    mercury_proto_write,
+    mercury_proto_read,
+    mercury_proto_session_state,
+    mercury_proto_peer,
+    mercury_proto_tx_submode,
+    mercury_proto_channel_busy,
+    mercury_proto_buffered_bytes,
+    mercury_proto_tx_bytes,
+    mercury_proto_rx_bytes,
+    mercury_proto_take_event,
+    mercury_proto_session_snr,
+    NULL, /* take_rx_burst */
+    NULL, /* take_rx_preview */
+    mercury_proto_list_modes,
+    mercury_proto_set_option,
+    mercury_proto_get_option,
+    NULL, /* broadcast */
+    NULL, /* take_tx_chunk */
+};
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
+{
+    if (host_abi_version != SOLO_PROTOCOL_ABI_VERSION)
+        return NULL;
+    return &kMercuryProtoVTable;
+}

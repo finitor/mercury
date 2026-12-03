@@ -1352,6 +1352,14 @@ doxygen:
 doxygen-clean:
 	rm -rf docs
 
+# Solo Chameleon ABI v1 plugin bundle (libmercury_phy.so, libmercury_protocol.so, mercury_mdl.json).
+# Pass SOLO_DIR=/path/to/solo if Solo is not checked out beside this repo.
+solo-plugin:
+	$(MAKE) -C solo_plugin
+
+solo-plugin-clean:
+	$(MAKE) -C solo_plugin clean
+
 test:
 	$(MAKE) -C tests test
 

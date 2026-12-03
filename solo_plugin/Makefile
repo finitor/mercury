@@ -1,0 +1,198 @@
+# Solo Chameleon plugin bundle for Mercury (ABI v1)
+#
+# Builds position-independent shared modules without touching the main Mercury
+# build tree:
+#   build/libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
+#   build/libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
+#   build/mercury_mdl.json        (MDL v1 manifest)
+#
+# Usage:
+#   make -C solo_plugin [SOLO_DIR=../solo]
+#   make -C solo_plugin clean
+
+ROOT      := ..
+SOLO_DIR  ?= $(ROOT)/../solo
+BUILD_DIR := build
+OBJ_DIR   := $(BUILD_DIR)/obj
+
+CC        ?= cc
+UNAME_S   := $(shell uname -s)
+
+GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo unknown000)
+
+BASE_CFLAGS := -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE -fPIC -fvisibility=hidden \
+               -DGIT_HASH=\"$(GIT_HASH)\" \
+               -I$(SOLO_DIR)/core \
+               -I$(ROOT) \
+               -I$(ROOT)/modem/freedv \
+               -I$(ROOT)/modem/mfsk \
+               -I$(ROOT)/modem \
+               -I$(ROOT)/datalink_broadcast \
+               -I$(ROOT)/data_interfaces \
+               -I$(ROOT)/datalink_arq \
+               -I$(ROOT)/audioio \
+               -I$(ROOT)/common \
+               -I$(ROOT)/common/iniparser \
+               -I$(ROOT)/gui_interface \
+               -I$(ROOT)/radio_io \
+               -I$(ROOT)/host
+
+ifeq ($(UNAME_S),Darwin)
+  SHLIB_LDFLAGS := -dynamiclib
+  SYS_LIBS      := -lm -lpthread
+else
+  SHLIB_LDFLAGS := -shared
+  SYS_LIBS      := -lm -lpthread -lrt
+endif
+
+# --- FreeDV / codec2 data-mode sources (compiled -fPIC for shared modules) ---
+# Exact object set from modem/freedv/Makefile (excludes CLI main() sources).
+FREEDV_FILES := \
+	freedv_api.c ofdm.c freedv_fsk.c cohpsk.c fsk.c kiss_fft.c freedv_1600.c fdmdv.c \
+	codec2_fft.c codec2.c pack.c kiss_fftr.c newamp1.c quantise.c lsp.c lpc.c mbest.c \
+	phase.c sine.c varicode.c freedv_700.c freedv_vhf_framing.c fmfsk.c filter.c \
+	freedv_data_channel.c ldpc_codes.c mpdecode_core.c interldpc.c golay23.c linreg.c \
+	nlp.c codebooknewamp1.c codebooknewamp1_energy.c codebooknewamp2.c codebooknewamp2_energy.c \
+	postfilter.c interp.c codebook.c codebookd.c codebookge.c codebookjmv.c ofdm_mode.c \
+	HRA_112_112.c HRA_56_56.c HRAb_396_504.c H_256_768_22.c H_256_512_4.c HRAa_1536_512.c \
+	H_128_256_5.c H_2064_516_sparse.c H_4096_8192_3d.c H_16200_9720.c H_IRA_3072_2304.c \
+	H_IRA_3072_2048.c H_IRA_3072_1536.c H_IRA_2048_1024.c H_16200_6480.c H_16200_7200.c \
+	H_16200_10800.c H_16200_11880.c H_16200_12600.c H_1024_2048_4f.c \
+	H_212_158.c phi0.c gp_interleaver.c modem_stats.c
+
+FREEDV_SRCS := $(addprefix $(ROOT)/modem/freedv/,$(FREEDV_FILES))
+FREEDV_OBJS := $(patsubst $(ROOT)/%.c,$(OBJ_DIR)/%.o,$(FREEDV_SRCS))
+
+# --- DataPhy plugin objects ---
+PHY_CORE_SRCS := \
+	$(ROOT)/modem/modem_freedv.c \
+	$(FREEDV_SRCS)
+
+PHY_OBJS := \
+	$(OBJ_DIR)/solo_plugin/mercury_phy.o \
+	$(patsubst $(ROOT)/%.c,$(OBJ_DIR)/%.o,$(PHY_CORE_SRCS))
+
+# --- Protocol plugin objects (MERCURY_HOST=daemon in-process engine) ---
+RAPTORQ_SRCS := $(wildcard $(ROOT)/datalink_broadcast/raptorq/lib/*.c) \
+                $(wildcard $(ROOT)/datalink_broadcast/raptorq/deps/obl/*.c)
+
+PROTO_CORE_SRCS := \
+	$(ROOT)/common/cfg_utils.c \
+	$(ROOT)/common/iniparser/iniparser.c \
+	$(ROOT)/common/iniparser/dictionary.c \
+	$(ROOT)/common/os_interop.c \
+	$(ROOT)/common/ring_buffer_posix.c \
+	$(ROOT)/common/shm_posix.c \
+	$(ROOT)/common/crc6.c \
+	$(ROOT)/common/hermes_log.c \
+	$(ROOT)/common/virtual_clock.c \
+	$(ROOT)/common/chan.c \
+	$(ROOT)/common/queue.c \
+	$(ROOT)/common/mercury_engine.c \
+	$(ROOT)/common/mercury_cli.c \
+	$(ROOT)/common/mercury_modes.c \
+	$(ROOT)/common/message_store.c \
+	$(ROOT)/datalink_arq/arq.c \
+	$(ROOT)/datalink_arq/arq_trace.c \
+	$(ROOT)/datalink_arq/arq_tnc.c \
+	$(ROOT)/datalink_arq/arith.c \
+	$(ROOT)/datalink_arq/arq_channels.c \
+	$(ROOT)/datalink_arq/arq_fsm.c \
+	$(ROOT)/datalink_arq/arq_protocol.c \
+	$(ROOT)/datalink_arq/arq_timing.c \
+	$(ROOT)/datalink_arq/arq_modem.c \
+	$(ROOT)/datalink_arq/carousel.c \
+	$(ROOT)/datalink_arq/rs_erasure.c \
+	$(ROOT)/datalink_broadcast/broadcast.c \
+	$(ROOT)/datalink_broadcast/kiss.c \
+	$(ROOT)/datalink_broadcast/bcast_file.c \
+	$(ROOT)/datalink_broadcast/bcast_carousel.c \
+	$(ROOT)/datalink_broadcast/bcast_rx_host.c \
+	$(RAPTORQ_SRCS) \
+	$(ROOT)/modem/modem.c \
+	$(ROOT)/modem/modem_freedv.c \
+	$(ROOT)/modem/modem_mfsk.c \
+	$(ROOT)/modem/mfsk/mfsk.c \
+	$(ROOT)/modem/mfsk/mfsk_ofdm.c \
+	$(ROOT)/modem/mfsk/mfsk_sync.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc_1_16.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc_2_16.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc_3_16.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc_5_16.c \
+	$(ROOT)/modem/mfsk/mfsk_ldpc_8_16.c \
+	$(ROOT)/modem/framer.c \
+	$(ROOT)/modem/channel_busy.c \
+	$(ROOT)/modem/monitor_frame.c \
+	$(FREEDV_SRCS) \
+	$(ROOT)/data_interfaces/tcp_interfaces.c \
+	$(ROOT)/data_interfaces/net.c \
+	$(ROOT)/gui_interface/ui_communication.c \
+	$(ROOT)/gui_interface/ui_status.c \
+	$(ROOT)/gui_interface/ui_devices.c \
+	$(ROOT)/gui_interface/ui_history.c \
+	$(ROOT)/gui_interface/websocket/ws_json.c \
+	$(ROOT)/host/audio_host.c \
+	$(ROOT)/host/radio_host.c \
+	$(ROOT)/host/ui_host.c \
+	$(ROOT)/host/api_host.c \
+	$(ROOT)/gui_interface/fyne-ui/engine/mercury_bridge.c
+
+PROTO_OBJS := \
+	$(OBJ_DIR)/solo_plugin/mercury_protocol.o \
+	$(patsubst $(ROOT)/%.c,$(OBJ_DIR)/%.o,$(PROTO_CORE_SRCS))
+
+RAPTORQ_INC := -I$(ROOT)/datalink_broadcast/raptorq/include -I$(ROOT)/datalink_broadcast/raptorq/deps
+
+PHY_LIB   := $(BUILD_DIR)/libmercury_phy.so
+PROTO_LIB := $(BUILD_DIR)/libmercury_protocol.so
+MDL_OUT   := $(BUILD_DIR)/mercury_mdl.json
+
+.PHONY: all clean check-solo-headers
+
+all: check-solo-headers $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT)
+
+check-solo-headers:
+	@test -f "$(SOLO_DIR)/core/solo/phy_plugin.h" || { \
+		echo "ERROR: Solo headers not found at SOLO_DIR=$(SOLO_DIR)"; \
+		echo "Pass SOLO_DIR=/path/to/solo"; \
+		exit 1; \
+	}
+
+$(OBJ_DIR)/solo_plugin/%.o: %.c mercury_ids.h
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/datalink_broadcast/raptorq/%.o: $(ROOT)/datalink_broadcast/raptorq/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) $(RAPTORQ_INC) -c $< -o $@
+
+$(OBJ_DIR)/datalink_broadcast/bcast_file.o: $(ROOT)/datalink_broadcast/bcast_file.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) $(RAPTORQ_INC) -c $< -o $@
+
+$(OBJ_DIR)/gui_interface/fyne-ui/engine/mercury_bridge.o: $(ROOT)/gui_interface/fyne-ui/engine/mercury_bridge.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) $(RAPTORQ_INC) -c $< -o $@
+
+$(OBJ_DIR)/%.o: $(ROOT)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) -c $< -o $@
+
+$(PHY_LIB): $(PHY_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(SHLIB_LDFLAGS) -o $@ $(PHY_OBJS) $(SYS_LIBS)
+	@echo "  -> $@"
+
+$(PROTO_LIB): $(PROTO_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(SHLIB_LDFLAGS) -o $@ $(PROTO_OBJS) $(SYS_LIBS)
+	@echo "  -> $@"
+
+$(MDL_OUT): mercury_mdl.json
+	@mkdir -p $(BUILD_DIR)
+	cp $< $@
+	@echo "  -> $@"
+
+clean:
+	rm -rf $(BUILD_DIR)

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "pack_name": "mercury-hf-mdl",
+  "pack_version": 1,
+  "protocol": {
+    "name": "mercury",
+    "framing": "mercury-ofdm-crc16",
+    "probe_interval_ms": 10,
+    "ring_window_ms": 5000,
+    "max_retries": 4,
+    "bandwidth_hz": 2300
+  },
+  "modes": [
+    {
+      "id": "0x6810",
+      "name": "mercury-datac16",
+      "family": "mercury",
+      "band": "hf500",
+      "modulation": "ofdm-qpsk",
+      "rate_num": 1,
+      "rate_den": 4,
+      "payload_bytes": 14,
+      "coded_bits": 128,
+      "bw_hz": 500,
+      "min_snr_db": -10.5
+    },
+    {
+      "id": "0x6820",
+      "name": "mercury-datac3",
+      "family": "mercury",
+      "band": "hf500",
+      "modulation": "ofdm-qpsk",
+      "rate_num": 1,
+      "rate_den": 2,
+      "payload_bytes": 126,
+      "coded_bits": 1024,
+      "bw_hz": 500,
+      "min_snr_db": -3.0
+    },
+    {
+      "id": "0x6830",
+      "name": "mercury-datac1",
+      "family": "mercury",
+      "band": "hf2300",
+      "modulation": "ofdm-qpsk",
+      "rate_num": 1,
+      "rate_den": 2,
+      "payload_bytes": 510,
+      "coded_bits": 4096,
+      "bw_hz": 2300,
+      "min_snr_db": 1.7
+    }
+  ]
+}

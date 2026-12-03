@@ -175,9 +175,11 @@ int mercury_engine_init(const mercury_config *cfg,
      * listening somewhere else. */
     const int requested_base_tcp_port  = base_tcp_port;
     const int requested_broadcast_port = broadcast_port;
-    if (base_tcp_port < 1 || base_tcp_port > 65534)
+    /* Negative ports (-1) explicitly disable TCP listeners for in-process host
+     * embeddings (such as the Solo Chameleon protocol plugin). */
+    if (base_tcp_port >= 0 && (base_tcp_port < 1 || base_tcp_port > 65534))
         base_tcp_port = DEFAULT_ARQ_PORT;
-    if (broadcast_port < 1 || broadcast_port > 65535)
+    if (broadcast_port >= 0 && (broadcast_port < 1 || broadcast_port > 65535))
         broadcast_port = DEFAULT_BROADCAST_PORT;
     bool verbose            = cfg->verbose;
 
