@@ -2,18 +2,19 @@
 #
 # Builds position-independent shared modules without touching the main Mercury
 # build tree:
-#   build/libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
-#   build/libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
-#   build/mercury_mdl.json        (MDL v1 manifest)
+#   build/mercury/libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
+#   build/mercury/libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
+#   build/mercury/mercury_mdl.json        (MDL v1 manifest)
 #
 # Usage:
 #   make -C solo_plugin [SOLO_DIR=../solo]
 #   make -C solo_plugin clean
 
-ROOT      := ..
-SOLO_DIR  ?= $(ROOT)/../solo
-BUILD_DIR := build
-OBJ_DIR   := $(BUILD_DIR)/obj
+ROOT       := ..
+SOLO_DIR   ?= $(ROOT)/../solo
+BUILD_DIR  := build
+BUNDLE_DIR := $(BUILD_DIR)/mercury
+OBJ_DIR    := $(BUILD_DIR)/obj
 
 CC        ?= cc
 UNAME_S   := $(shell uname -s)
@@ -144,9 +145,9 @@ PROTO_OBJS := \
 
 RAPTORQ_INC := -I$(ROOT)/datalink_broadcast/raptorq/include -I$(ROOT)/datalink_broadcast/raptorq/deps
 
-PHY_LIB   := $(BUILD_DIR)/libmercury_phy.so
-PROTO_LIB := $(BUILD_DIR)/libmercury_protocol.so
-MDL_OUT   := $(BUILD_DIR)/mercury_mdl.json
+PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
+PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
+MDL_OUT   := $(BUNDLE_DIR)/mercury_mdl.json
 
 .PHONY: all clean check-solo-headers
 
@@ -180,17 +181,17 @@ $(OBJ_DIR)/%.o: $(ROOT)/%.c
 	$(CC) $(BASE_CFLAGS) -c $< -o $@
 
 $(PHY_LIB): $(PHY_OBJS)
-	@mkdir -p $(BUILD_DIR)
+	@mkdir -p $(BUNDLE_DIR)
 	$(CC) $(SHLIB_LDFLAGS) -o $@ $(PHY_OBJS) $(SYS_LIBS)
 	@echo "  -> $@"
 
 $(PROTO_LIB): $(PROTO_OBJS)
-	@mkdir -p $(BUILD_DIR)
+	@mkdir -p $(BUNDLE_DIR)
 	$(CC) $(SHLIB_LDFLAGS) -o $@ $(PROTO_OBJS) $(SYS_LIBS)
 	@echo "  -> $@"
 
 $(MDL_OUT): mercury_mdl.json
-	@mkdir -p $(BUILD_DIR)
+	@mkdir -p $(BUNDLE_DIR)
 	cp $< $@
 	@echo "  -> $@"
 
