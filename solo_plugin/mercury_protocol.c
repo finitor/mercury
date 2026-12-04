@@ -43,6 +43,16 @@
 #define MERCURY_EVT_CAP        32
 #define MERCURY_EVT_LINE_LEN   160
 #define MERCURY_AUDIO_CHUNK    256
+#define MERCURY_BCAST_HEARD_CAP 8
+#define MERCURY_BCAST_SENT_CAP  16
+#define MERCURY_BCAST_FRAME_MAX 512
+
+typedef struct {
+    int    mode;
+    double snr_db;
+    uint8_t data[MERCURY_BCAST_FRAME_MAX];
+    size_t len;
+} MercuryBcastHeard;
 
 static atomic_bool g_mercury_active = false;
 
@@ -81,6 +91,16 @@ typedef struct {
     int               ev_head;
     int               ev_tail;
     int               ev_count;
+
+    pthread_mutex_t   bcast_lock;
+    int               next_bcast_key;
+    int64_t           next_bcast_id;
+    int64_t           bcast_sent[MERCURY_BCAST_SENT_CAP];
+    size_t            bcast_sent_count;
+    MercuryBcastHeard bcast_heard[MERCURY_BCAST_HEARD_CAP];
+    int               bcast_heard_head;
+    int               bcast_heard_tail;
+    int               bcast_heard_count;
 } MercuryProtoState;
 
 static inline int16_t dbl_to_i16(double s)
@@ -135,6 +155,26 @@ static int on_mercury_ptt(bool tx, void *user)
     if (st)
         atomic_store(&st->ptt_on, tx);
     return 0;
+}
+
+static void on_mercury_bcast_frame(const uint8_t *frame, size_t len, int mode, float snr, void *user)
+{
+    MercuryProtoState *st = (MercuryProtoState *)user;
+    if (!st || !frame || len == 0u)
+        return;
+    pthread_mutex_lock(&st->bcast_lock);
+    if (st->bcast_heard_count >= MERCURY_BCAST_HEARD_CAP) {
+        st->bcast_heard_head = (st->bcast_heard_head + 1) % MERCURY_BCAST_HEARD_CAP;
+        --st->bcast_heard_count;
+    }
+    MercuryBcastHeard *h = &st->bcast_heard[st->bcast_heard_tail];
+    h->mode   = mode;
+    h->snr_db = (double)snr;
+    h->len    = (len > MERCURY_BCAST_FRAME_MAX) ? MERCURY_BCAST_FRAME_MAX : len;
+    memcpy(h->data, frame, h->len);
+    st->bcast_heard_tail = (st->bcast_heard_tail + 1) % MERCURY_BCAST_HEARD_CAP;
+    ++st->bcast_heard_count;
+    pthread_mutex_unlock(&st->bcast_lock);
 }
 
 static int parse_bw_hz(int hz)
@@ -270,6 +310,7 @@ static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtoco
     st->host_log   = host ? host->log : NULL;
     st->host_ctx   = host ? host->ctx : NULL;
     pthread_mutex_init(&st->ev_lock, NULL);
+    pthread_mutex_init(&st->bcast_lock, NULL);
     read_manifest_bw(st, host ? host->mdl_json : NULL);
 
     mercury_host_radio_ops radio_ops;
@@ -296,11 +337,18 @@ static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtoco
         arq_shutdown();  /* the engine may have failed after arq_init(): see destroy */
         tnc_set_host_event_cb(NULL, NULL);
         mercury_host_set_radio(NULL);
+        pthread_mutex_destroy(&st->bcast_lock);
         pthread_mutex_destroy(&st->ev_lock);
         st->magic = 0u;
         atomic_store(&g_mercury_active, false);
         return -3;
     }
+
+    mercury_host_bcast_rx_ops bcast_ops;
+    memset(&bcast_ops, 0, sizeof(bcast_ops));
+    bcast_ops.on_frame = on_mercury_bcast_frame;
+    bcast_ops.user     = st;
+    (void)mercury_host_set_bcast_rx(&bcast_ops);
 
     apply_bw_cmd(st->base_bw_hz);
     return 0;
@@ -312,6 +360,7 @@ static void mercury_proto_destroy(void *state)
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
 
+    (void)mercury_host_set_bcast_rx(NULL);
     mercury_host_tnc_release();
     tnc_set_host_event_cb(NULL, NULL);
     mercury_request_shutdown();
@@ -324,6 +373,7 @@ static void mercury_proto_destroy(void *state)
      * rig_service and tci tests.  After the engine, so its goodbye still has ARQ. */
     arq_shutdown();
     mercury_host_set_radio(NULL);
+    pthread_mutex_destroy(&st->bcast_lock);
     pthread_mutex_destroy(&st->ev_lock);
     st->magic = 0u;
     atomic_store(&g_mercury_active, false);
@@ -678,6 +728,125 @@ static size_t mercury_proto_get_option(const void *state, const char *key, char 
     return 0u;
 }
 
+static int mercury_bcast_open_group(void *state, const char *group, const char *from_call)
+{
+    (void)group;
+    (void)from_call;
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC)
+        return -1;
+    return ++st->next_bcast_key;
+}
+
+static void mercury_bcast_close_group(void *state, int key)
+{
+    (void)state;
+    (void)key;
+}
+
+static size_t mercury_bcast_burst_capacity(const void *state, const char *mode)
+{
+    (void)state;
+    (void)mode;
+    size_t max_b = mercury_host_bcast_chat_max();
+    return max_b > 0u ? max_b : 120u;
+}
+
+static int64_t mercury_bcast_submit(void *state, int key, const char *mode,
+                                    const uint8_t *const *frames, const size_t *frame_lens,
+                                    size_t n_frames, int dup)
+{
+    (void)key;
+    (void)mode;
+    (void)dup;
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !frames || !frame_lens || n_frames == 0u)
+        return -1;
+    for (size_t i = 0u; i < n_frames; ++i) {
+        if (!frames[i] || frame_lens[i] == 0u)
+            continue;
+        char text[1024];
+        size_t n = frame_lens[i];
+        if (n >= sizeof(text))
+            n = sizeof(text) - 1u;
+        memcpy(text, frames[i], n);
+        text[n] = '\0';
+        if (mercury_host_chat_send("bcast", text) != MERCURY_HOST_OK)
+            return -2;
+    }
+    pthread_mutex_lock(&st->bcast_lock);
+    int64_t id = ++st->next_bcast_id;
+    if (st->bcast_sent_count < MERCURY_BCAST_SENT_CAP)
+        st->bcast_sent[st->bcast_sent_count++] = id;
+    pthread_mutex_unlock(&st->bcast_lock);
+    return id;
+}
+
+static size_t mercury_bcast_take_sent(void *state, int64_t *ids_out, size_t cap)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !ids_out || cap == 0u)
+        return 0u;
+    pthread_mutex_lock(&st->bcast_lock);
+    size_t n = (st->bcast_sent_count < cap) ? st->bcast_sent_count : cap;
+    if (n > 0u) {
+        memcpy(ids_out, st->bcast_sent, n * sizeof(int64_t));
+        memmove(st->bcast_sent, st->bcast_sent + n, (st->bcast_sent_count - n) * sizeof(int64_t));
+        st->bcast_sent_count -= n;
+    }
+    pthread_mutex_unlock(&st->bcast_lock);
+    return n;
+}
+
+static int mercury_bcast_take_heard(void *state, SoloProtocolHeardBurst *out)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out)
+        return 0;
+    pthread_mutex_lock(&st->bcast_lock);
+    if (st->bcast_heard_count == 0) {
+        pthread_mutex_unlock(&st->bcast_lock);
+        return 0;
+    }
+    MercuryBcastHeard h = st->bcast_heard[st->bcast_heard_head];
+    st->bcast_heard_head = (st->bcast_heard_head + 1) % MERCURY_BCAST_HEARD_CAP;
+    --st->bcast_heard_count;
+    pthread_mutex_unlock(&st->bcast_lock);
+
+    out->has_key  = 0;
+    out->key      = 0;
+    out->call[0]  = '\0';
+    snprintf(out->submode, sizeof(out->submode), "%s", mode_name_short(h.mode));
+    out->n_cw     = 1;
+    out->lost     = 0;
+    out->has_snr  = 1;
+    out->snr_db   = h.snr_db;
+    out->n_frames = 0u;
+    if (out->frame_data_out && out->frame_lens_out && out->frame_lens_cap >= 1u && out->frame_data_cap >= h.len) {
+        memcpy(out->frame_data_out, h.data, h.len);
+        out->frame_lens_out[0] = h.len;
+        out->n_frames          = 1u;
+    }
+    return 1;
+}
+
+static void mercury_bcast_set_access(void *state, int persist, double slot_s)
+{
+    (void)state;
+    (void)persist;
+    (void)slot_s;
+}
+
+static const SoloProtocolBroadcastVTable kMercuryBcastVTable = {
+    mercury_bcast_open_group,
+    mercury_bcast_close_group,
+    mercury_bcast_burst_capacity,
+    mercury_bcast_submit,
+    mercury_bcast_take_sent,
+    mercury_bcast_take_heard,
+    mercury_bcast_set_access,
+};
+
 static const SoloProtocolVTable kMercuryProtoVTable = {
     SOLO_PROTOCOL_ABI_VERSION,
     (uint32_t)sizeof(SoloProtocolVTable),
@@ -685,9 +854,9 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     MERCURY_SOLO_DISPLAY_NAME,
     MERCURY_VERSION,
     MERCURY_SOLO_LICENSE,
-    "Rhizomatica Mercury HF OFDM/MFSK adaptive Carousel ARQ modem (500/2300/2750 Hz)",
+    "Rhizomatica Mercury HF OFDM/MFSK adaptive Carousel ARQ + broadcast modem (500/2300/2750 Hz)",
     kMercuryIconSvg,
-    SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE,
+    SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_BROADCAST | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE,
     kMercuryOptionsSchemaJson,
     mercury_proto_state_size,
     mercury_proto_init,
@@ -717,7 +886,7 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     mercury_proto_list_modes,
     mercury_proto_set_option,
     mercury_proto_get_option,
-    NULL, /* broadcast */
+    &kMercuryBcastVTable,
     NULL, /* take_tx_chunk */
 };
 
