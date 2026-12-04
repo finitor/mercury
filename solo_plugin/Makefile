@@ -8,6 +8,7 @@
 #
 # Usage:
 #   make -C solo_plugin [SOLO_DIR=../solo]
+#   make -C solo_plugin check   (load, init/destroy twice, unload: test_unload.c)
 #   make -C solo_plugin clean
 
 ROOT       := ..
@@ -41,9 +42,11 @@ BASE_CFLAGS := -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE -fPIC -fvisibility=hi
 ifeq ($(UNAME_S),Darwin)
   SHLIB_LDFLAGS := -dynamiclib
   SYS_LIBS      := -lm -lpthread
+  DL_LIBS       :=
 else
   SHLIB_LDFLAGS := -shared
   SYS_LIBS      := -lm -lpthread -lrt
+  DL_LIBS       := -ldl
 endif
 
 # --- FreeDV / codec2 data-mode sources (compiled -fPIC for shared modules) ---
@@ -149,7 +152,7 @@ PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
 PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
 MDL_OUT   := $(BUNDLE_DIR)/mercury_mdl.json
 
-.PHONY: all clean check-solo-headers
+.PHONY: all clean check check-solo-headers
 
 all: check-solo-headers $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT)
 
@@ -194,6 +197,17 @@ $(MDL_OUT): mercury_mdl.json
 	@mkdir -p $(BUNDLE_DIR)
 	cp $< $@
 	@echo "  -> $@"
+
+# Load the protocol module as Solo does, init and destroy it twice and unload
+# it: no thread of Mercury's may outlive destroy (test_unload.c).
+TEST_UNLOAD := $(BUILD_DIR)/test_unload
+
+$(TEST_UNLOAD): test_unload.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/core -o $@ $< $(DL_LIBS)
+
+check: all $(TEST_UNLOAD)
+	./$(TEST_UNLOAD) $(PROTO_LIB)
 
 clean:
 	rm -rf $(BUILD_DIR)
