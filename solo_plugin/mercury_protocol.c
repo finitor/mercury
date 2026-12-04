@@ -293,6 +293,7 @@ static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtoco
     cfg.trace              = false;
 
     if (mercury_engine_init(&cfg, NULL, NULL, false, FREEDV_MODE_DATAC3, 0) != 0) {
+        arq_shutdown();  /* the engine may have failed after arq_init(): see destroy */
         tnc_set_host_event_cb(NULL, NULL);
         mercury_host_set_radio(NULL);
         pthread_mutex_destroy(&st->ev_lock);
@@ -315,6 +316,13 @@ static void mercury_proto_destroy(void *state)
     tnc_set_host_event_cb(NULL, NULL);
     mercury_request_shutdown();
     mercury_shutdown();
+    /* The engine's teardown leaves the ARQ event loop and its two bridge
+     * threads running (it never calls arq_shutdown(); a standalone Mercury
+     * exits next anyway).  Here the host goes on, may init us again (arq_init()
+     * would start a second set over the same globals) and dlclose()s this
+     * module, after which those threads run in unmapped code: SIGSEGV in Solo's
+     * rig_service and tci tests.  After the engine, so its goodbye still has ARQ. */
+    arq_shutdown();
     mercury_host_set_radio(NULL);
     pthread_mutex_destroy(&st->ev_lock);
     st->magic = 0u;
