@@ -39,6 +39,29 @@ static const char *dl_error(void)
     snprintf(text, sizeof(text), "Windows error %lu", (unsigned long)GetLastError());
     return text;
 }
+/* Whether Windows itself started a thread: its DLL loader and thread pool keep
+ * workers (ntdll) that come and go by themselves, and so does its x64 emulator
+ * on ARM (xtajit). Mercury's start in the C runtime. */
+static int is_system_thread(DWORD id)
+{
+    typedef LONG(WINAPI * QueryFn)(HANDLE, int, PVOID, ULONG, PULONG);
+    enum { THREAD_START_ADDRESS = 9 };  /* ThreadQuerySetWin32StartAddress */
+    QueryFn query = (QueryFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    HANDLE t = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
+    if (!t)
+        return 0;
+    void *start = NULL;
+    HMODULE mod = NULL;
+    char path[MAX_PATH] = "";
+    if (query && query(t, THREAD_START_ADDRESS, &start, sizeof(start), NULL) >= 0 &&
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)start, &mod))
+        GetModuleFileNameA(mod, path, sizeof(path));
+    CloseHandle(t);
+    const char *name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    return _stricmp(name, "ntdll.dll") == 0 || _strnicmp(name, "xtajit", 6) == 0;
+}
 static int thread_count(void)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -47,7 +70,7 @@ static int thread_count(void)
     THREADENTRY32 e = { .dwSize = sizeof(e) };
     int n = 0;
     for (BOOL more = Thread32First(snap, &e); more; more = Thread32Next(snap, &e))
-        if (e.th32OwnerProcessID == GetCurrentProcessId())
+        if (e.th32OwnerProcessID == GetCurrentProcessId() && !is_system_thread(e.th32ThreadID))
             n++;
     CloseHandle(snap);
     return n;
@@ -146,6 +169,8 @@ int main(int argc, char **argv)
             void *other = calloc(1, size);
             check(vt->init(other, size, &host) != 0, "a second instance at once is refused");
             free(other);
+            /* Otherwise the count after destroy would prove nothing. */
+            check(thread_count() > before, "the engine's threads are counted while it runs");
             vt->destroy(state);
         }
         free(state);
