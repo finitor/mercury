@@ -1,19 +1,45 @@
 # Solo Chameleon plugin bundle for Mercury (ABI v1)
 #
-# Builds position-independent shared modules without touching the main Mercury
-# build tree:
-#   build/mercury/libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
-#   build/mercury/libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
-#   build/mercury/mercury_mdl.json        (MDL v1 manifest)
+# Builds shared modules without touching the main Mercury build tree:
+#   libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
+#   libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
+#   mercury_mdl.json        (MDL v1 manifest)
+# On Windows the modules are mercury_phy.dll and mercury_protocol.dll.
+#
+# They are built in build/mercury/ (build-w64/mercury/ for Windows) and copied to
+# PLUGIN_DIR/mercury/. PLUGIN_DIR defaults to the user's plugin folder that Solo
+# searches when it starts, so the next start of Solo finds them:
+#   macOS    ~/Library/Application Support/solo/plugins
+#   Linux    $XDG_DATA_HOME/solo/plugins, or ~/.local/share/solo/plugins
+#   Windows  %LOCALAPPDATA%\solo\plugins   (stop Solo first: Windows locks a loaded DLL)
 #
 # Usage:
-#   make -C solo_plugin [SOLO_DIR=../solo]
-#   make -C solo_plugin check   (load, init/destroy twice, unload: test_unload.c)
-#   make -C solo_plugin clean
+#   make -C solo_plugin [SOLO_DIR=../solo] [PLUGIN_DIR=<dir>]
+#   make -C solo_plugin bundle  (build only, copy nothing)
+#   make -C solo_plugin check   (build, then load, init/destroy twice, unload: test_unload.c)
+#   make -C solo_plugin clean   (add OS=Windows_NT for build-w64)
+#
+# Windows (x64) uses MinGW-w64, as Mercury itself does: its threads are POSIX ones,
+# which MSVC lacks. An MSVC-built Solo loads the result, since the plugin interface
+# is plain C. On Windows, from a shell with make and gcc, the commands above do.
+# From another system:
+#   make -C solo_plugin OS=Windows_NT CC=x86_64-w64-mingw32-gcc
+# which copies nothing unless PLUGIN_DIR is given; copy build-w64/mercury over.
 
 ROOT       := ..
 SOLO_DIR   ?= $(ROOT)/../solo
-BUILD_DIR  := build
+
+# Where Solo looks for the user's plugins (Solo's app/options.cpp, default_plugin_dirs).
+ifeq ($(OS),Windows_NT)
+  BUILD_DIR  := build-w64
+  PLUGIN_DIR ?= $(if $(LOCALAPPDATA),$(subst \,/,$(LOCALAPPDATA))/solo/plugins)
+else ifeq ($(shell uname -s),Darwin)
+  BUILD_DIR  := build
+  PLUGIN_DIR ?= $(HOME)/Library/Application Support/solo/plugins
+else
+  BUILD_DIR  := build
+  PLUGIN_DIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/solo/plugins
+endif
 BUNDLE_DIR := $(BUILD_DIR)/mercury
 OBJ_DIR    := $(BUILD_DIR)/obj
 
@@ -22,7 +48,7 @@ UNAME_S   := $(shell uname -s)
 
 GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo unknown000)
 
-BASE_CFLAGS := -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE -fPIC -fvisibility=hidden \
+BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibility=hidden \
                -DGIT_HASH=\"$(GIT_HASH)\" \
                -I$(SOLO_DIR)/core \
                -I$(ROOT) \
@@ -39,11 +65,19 @@ BASE_CFLAGS := -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE -fPIC -fvisibility=hi
                -I$(ROOT)/radio_io \
                -I$(ROOT)/host
 
-ifeq ($(UNAME_S),Darwin)
+ifeq ($(OS),Windows_NT)
+  # GCC's and winpthread's runtimes go inside the module, so it needs no DLL of MinGW's.
+  PIC_CFLAGS    :=
+  SHLIB_LDFLAGS := -shared
+  SYS_LIBS      := -lm -lws2_32 -static-libgcc -l:libwinpthread.a
+  DL_LIBS       :=
+else ifeq ($(UNAME_S),Darwin)
+  PIC_CFLAGS    := -fPIC
   SHLIB_LDFLAGS := -dynamiclib
   SYS_LIBS      := -lm -lpthread
   DL_LIBS       :=
 else
+  PIC_CFLAGS    := -fPIC
   SHLIB_LDFLAGS := -shared
   SYS_LIBS      := -lm -lpthread -lrt
   DL_LIBS       := -ldl
@@ -148,13 +182,36 @@ PROTO_OBJS := \
 
 RAPTORQ_INC := -I$(ROOT)/datalink_broadcast/raptorq/include -I$(ROOT)/datalink_broadcast/raptorq/deps
 
-PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
-PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
+# The names CMake gives Solo's own plugins on each system.
+ifeq ($(OS),Windows_NT)
+  PHY_LIB   := $(BUNDLE_DIR)/mercury_phy.dll
+  PROTO_LIB := $(BUNDLE_DIR)/mercury_protocol.dll
+else
+  PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
+  PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
+endif
 MDL_OUT   := $(BUNDLE_DIR)/mercury_mdl.json
 
-.PHONY: all clean check check-solo-headers
+.PHONY: all bundle install clean check check-solo-headers
 
-all: check-solo-headers $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT)
+all: install
+
+bundle: check-solo-headers $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT)
+
+# Each file is copied beside its final name and renamed, so a running Solo keeps the
+# copy it has loaded.
+install: bundle
+ifeq ($(strip $(PLUGIN_DIR)),)
+	@echo "Not copied to a Solo plugin folder: no LOCALAPPDATA or PLUGIN_DIR. The bundle is $(BUNDLE_DIR)"
+else
+	@mkdir -p "$(PLUGIN_DIR)/mercury"
+	@for f in $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT); do \
+		n=$$(basename $$f); \
+		cp $$f "$(PLUGIN_DIR)/mercury/.$$n.new" && \
+		mv -f "$(PLUGIN_DIR)/mercury/.$$n.new" "$(PLUGIN_DIR)/mercury/$$n" || exit 1; \
+	done
+	@echo "  -> $(PLUGIN_DIR)/mercury"
+endif
 
 check-solo-headers:
 	@test -f "$(SOLO_DIR)/core/solo/phy_plugin.h" || { \
@@ -206,7 +263,7 @@ $(TEST_UNLOAD): test_unload.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/core -o $@ $< $(DL_LIBS)
 
-check: all $(TEST_UNLOAD)
+check: bundle $(TEST_UNLOAD)
 	./$(TEST_UNLOAD) $(PROTO_LIB)
 
 clean:

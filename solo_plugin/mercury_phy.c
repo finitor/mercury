@@ -437,12 +437,7 @@ static const SoloPhyVTable kMercuryPhyVTable = {
     mercury_phy_preamble_active,
 };
 
-#if defined(_WIN32)
-__declspec(dllexport)
-#else
-__attribute__((visibility("default")))
-#endif
-const SoloPhyVTable *solo_phy_register(uint32_t host_abi_version)
+SOLO_PLUGIN_EXPORT const SoloPhyVTable *solo_phy_register(uint32_t host_abi_version)
 {
     if (host_abi_version != SOLO_PHY_ABI_VERSION)
         return NULL;

@@ -888,14 +888,10 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     mercury_proto_get_option,
     &kMercuryBcastVTable,
     NULL, /* take_tx_chunk */
+    NULL, /* ping */
 };
 
-#if defined(_WIN32)
-__declspec(dllexport)
-#else
-__attribute__((visibility("default")))
-#endif
-const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
+SOLO_PLUGIN_EXPORT const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
 {
     if (host_abi_version != SOLO_PROTOCOL_ABI_VERSION)
         return NULL;
