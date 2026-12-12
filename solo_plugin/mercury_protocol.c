@@ -128,6 +128,19 @@ static void push_event(MercuryProtoState *st, const char *line)
     pthread_mutex_unlock(&st->ev_lock);
 }
 
+/* Mercury's TNC reports "CONNECTED <caller> <callee> <bw>". Solo takes the peer
+ * from the first word, whichever side called (solo/protocol_plugin.h,
+ * take_event), so when this station called, the two calls change places. */
+static void connected_peer_first(char *line, size_t cap, const char *my_call)
+{
+    char caller[CALLSIGN_MAX_SIZE], callee[CALLSIGN_MAX_SIZE];
+    int  bw = 0;
+    char fmt[48];
+    snprintf(fmt, sizeof(fmt), "CONNECTED %%%ds %%%ds %%d", CALLSIGN_MAX_SIZE - 1, CALLSIGN_MAX_SIZE - 1);
+    if (sscanf(line, fmt, caller, callee, &bw) == 3 && strcmp(caller, my_call) == 0)
+        snprintf(line, cap, "CONNECTED %s %s %d", callee, caller, bw);
+}
+
 static void on_mercury_tnc_event(const char *raw_line, void *user)
 {
     MercuryProtoState *st = (MercuryProtoState *)user;
@@ -145,6 +158,12 @@ static void on_mercury_tnc_event(const char *raw_line, void *user)
     if (strncmp(clean, "CONNECTED ", 10) == 0 ||
         strcmp(clean, "DISCONNECTED") == 0 ||
         strncmp(clean, "DISCONNECTED ", 13) == 0) {
+        if (clean[0] == 'C') {
+            /* tnc_send_connected() has released the lock this takes. */
+            char my_call[CALLSIGN_MAX_SIZE], src[CALLSIGN_MAX_SIZE], dst[CALLSIGN_MAX_SIZE];
+            arq_conn_get_calls(my_call, src, dst, CALLSIGN_MAX_SIZE);
+            connected_peer_first(clean, sizeof(clean), my_call);
+        }
         push_event(st, clean);
     }
 }
@@ -888,14 +907,10 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     mercury_proto_get_option,
     &kMercuryBcastVTable,
     NULL, /* take_tx_chunk */
+    NULL, /* ping */
 };
 
-#if defined(_WIN32)
-__declspec(dllexport)
-#else
-__attribute__((visibility("default")))
-#endif
-const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
+SOLO_PLUGIN_EXPORT const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
 {
     if (host_abi_version != SOLO_PROTOCOL_ABI_VERSION)
         return NULL;

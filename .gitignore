@@ -126,3 +126,4 @@ sailfish/.gl/
 
 # Solo Chameleon plugin build outputs
 solo_plugin/build/
+solo_plugin/build-w64/

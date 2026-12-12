@@ -12,7 +12,6 @@
  * Usage: test_unload path/to/libmercury_protocol.so   (make -C solo_plugin check)
  * Exit 0 on success; 1 on a failed check.  A thread left running after the
  * unload kills the process instead (SIGSEGV), which also fails the check. */
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +19,68 @@
 
 #include "solo/protocol_plugin.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <tlhelp32.h>
+/* As Solo's loader does on Windows (core/solo/dynlib.cpp): the plugin's own
+ * directory first for the DLLs it needs.  The path must then be absolute. */
+static void *dl_open(const char *path)
+{
+    char full[MAX_PATH];
+    if (!GetFullPathNameA(path, sizeof(full), full, NULL))
+        return NULL;
+    return (void *)LoadLibraryExA(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+}
+static void *dl_symbol(void *lib, const char *name) { return (void *)GetProcAddress((HMODULE)lib, name); }
+static void dl_close(void *lib) { FreeLibrary((HMODULE)lib); }
+static const char *dl_error(void)
+{
+    static char text[64];
+    snprintf(text, sizeof(text), "Windows error %lu", (unsigned long)GetLastError());
+    return text;
+}
+/* Whether Windows itself started a thread: its DLL loader and thread pool keep
+ * workers (ntdll) that come and go by themselves, and so does its x64 emulator
+ * on ARM (xtajit). Mercury's start in the C runtime. */
+static int is_system_thread(DWORD id)
+{
+    typedef LONG(WINAPI * QueryFn)(HANDLE, int, PVOID, ULONG, PULONG);
+    enum { THREAD_START_ADDRESS = 9 };  /* ThreadQuerySetWin32StartAddress */
+    QueryFn query = (QueryFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    HANDLE t = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
+    if (!t)
+        return 0;
+    void *start = NULL;
+    HMODULE mod = NULL;
+    char path[MAX_PATH] = "";
+    if (query && query(t, THREAD_START_ADDRESS, &start, sizeof(start), NULL) >= 0 &&
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)start, &mod))
+        GetModuleFileNameA(mod, path, sizeof(path));
+    CloseHandle(t);
+    const char *name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    return _stricmp(name, "ntdll.dll") == 0 || _strnicmp(name, "xtajit", 6) == 0;
+}
+static int thread_count(void)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return -1;
+    THREADENTRY32 e = { .dwSize = sizeof(e) };
+    int n = 0;
+    for (BOOL more = Thread32First(snap, &e); more; more = Thread32Next(snap, &e))
+        if (e.th32OwnerProcessID == GetCurrentProcessId() && !is_system_thread(e.th32ThreadID))
+            n++;
+    CloseHandle(snap);
+    return n;
+}
+#else
+#include <dlfcn.h>
+static void *dl_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+static void *dl_symbol(void *lib, const char *name) { return dlsym(lib, name); }
+static void dl_close(void *lib) { dlclose(lib); }
+static const char *dl_error(void) { return dlerror(); }
 #ifdef __APPLE__
 #include <mach/mach.h>
 static int thread_count(void)
@@ -48,6 +109,7 @@ static int thread_count(void)
     return n;
 }
 #endif
+#endif
 
 /* Threads may take a moment to finish after being joined or told to stop. */
 #define SETTLE_US 300000
@@ -74,13 +136,13 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);  /* a crash must not swallow the lines before it */
     const int before = thread_count();
 
-    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    void *lib = dl_open(argv[1]);
     if (!lib)
     {
-        fprintf(stderr, "dlopen: %s\n", dlerror());
+        fprintf(stderr, "cannot load %s: %s\n", argv[1], dl_error());
         return 2;
     }
-    SoloProtocolRegisterFn reg = (SoloProtocolRegisterFn)dlsym(lib, "solo_protocol_register");
+    SoloProtocolRegisterFn reg = (SoloProtocolRegisterFn)dl_symbol(lib, "solo_protocol_register");
     const SoloProtocolVTable *vt = reg ? reg(SOLO_PROTOCOL_ABI_VERSION) : NULL;
     if (!vt)
     {
@@ -107,6 +169,8 @@ int main(int argc, char **argv)
             void *other = calloc(1, size);
             check(vt->init(other, size, &host) != 0, "a second instance at once is refused");
             free(other);
+            /* Otherwise the count after destroy would prove nothing. */
+            check(thread_count() > before, "the engine's threads are counted while it runs");
             vt->destroy(state);
         }
         free(state);
@@ -117,7 +181,7 @@ int main(int argc, char **argv)
         check(after == before, what);
     }
 
-    dlclose(lib);
+    dl_close(lib);
     usleep(AFTER_UNLOAD_US);
     check(1, "process still alive after unload");
     return failures ? 1 : 0;
