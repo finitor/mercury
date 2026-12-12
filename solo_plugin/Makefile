@@ -16,7 +16,7 @@
 # Usage:
 #   make -C solo_plugin [SOLO_DIR=../solo] [PLUGIN_DIR=<dir>]
 #   make -C solo_plugin bundle  (build only, copy nothing)
-#   make -C solo_plugin check   (build, then load, init/destroy twice, unload: test_unload.c)
+#   make -C solo_plugin check   (build, then test_events.c, and load, init/destroy twice, unload: test_unload.c)
 #   make -C solo_plugin clean   (add OS=Windows_NT for build-w64)
 #
 # Windows (x64) uses MinGW-w64, as Mercury itself does: its threads are POSIX ones,
@@ -263,7 +263,14 @@ $(TEST_UNLOAD): test_unload.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/core -o $@ $< $(DL_LIBS)
 
-check: bundle $(TEST_UNLOAD)
+# The plugin's events, as Solo reads them (test_events.c).
+TEST_EVENTS := $(BUILD_DIR)/test_events
+
+$(TEST_EVENTS): test_events.c mercury_protocol.c mercury_ids.h $(PROTO_OBJS)
+	$(CC) $(BASE_CFLAGS) -o $@ $< $(filter-out $(OBJ_DIR)/solo_plugin/mercury_protocol.o,$(PROTO_OBJS)) $(SYS_LIBS)
+
+check: bundle $(TEST_UNLOAD) $(TEST_EVENTS)
+	./$(TEST_EVENTS)
 	./$(TEST_UNLOAD) $(PROTO_LIB)
 
 clean:
