@@ -52,27 +52,77 @@ PROJECT_INC = -I../common -I../modem -I../modem/mfsk -I../datalink_arq -I../data
 CFLAGS = $(filter-out -MMD -MP,$(COMMON_CFLAGS)) $(UNITY_CFLAGS) $(UNITY_INC) $(PROJECT_INC)
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-LDFLAGS = -lpthread -lm $(SAN_LDFLAGS)
+LDFLAGS = -lpthread -lm $(SAN_LDFLAGS) $(CRYPTO_LDFLAGS) $(FFTW3F_LDFLAGS)
 else
-LDFLAGS = -lpthread -lrt -lm $(SAN_LDFLAGS) $(ATOMIC_LDFLAGS)
+LDFLAGS = -lpthread -lrt -lm $(SAN_LDFLAGS) $(ATOMIC_LDFLAGS) $(CRYPTO_LDFLAGS) $(FFTW3F_LDFLAGS)
 endif
+
+# ARQ session encryption.  Its tests need the libsodium backend (config.mk);
+# without one noise_kk.c compiles to nothing and there is nothing to test.
+ARQ_CRYPTO_SRC = ../datalink_arq/arq_crypto.c ../common/noise_kk.c
 
 # Shared mock stubs for ARQ tests
 ARQ_STUBS = datalink_arq/arq_test_stubs.c
 
 # Test executables
-TEST_BINS = test_ring_buffer test_arq_protocol test_arq_timing test_arq_fsm test_arq_reactor_lock \
+TEST_BINS = test_ring_buffer test_arq_protocol test_mode_table test_arq_timing test_arq_fsm test_arq_reactor_lock \
             test_tcp_interfaces test_resampler test_pcm24 test_cap_recover test_play_recover test_arq_sim \
             test_arq_conn test_cfg_utils test_arq_tnc test_channel_busy \
-            test_freedv_harq test_sock_wire test_rtp_wire test_hl2_wire test_hl2_dsp test_virtual_clock test_watterson \
-            test_mercury_prng test_bcast_file test_car_short_msg \
-            test_ofdm_acq test_tx_bpf test_crc_seed test_ui_status test_ui_devices test_ui_ptt_persist test_tx_pacing test_radio_port test_net_probe \
-            test_radio_io_frequency test_mfsk test_rs_erasure test_carousel test_carousel_sim test_car_explore test_car_poll_size test_car_pattern_late test_car_probe_up \
-            test_mfsk_harq test_mfsk_modem test_rx_inflight test_pattern_ack_detection \
+            test_freedv_harq test_sock_wire test_rtp_wire test_rx_extra test_hl2_wire test_hl2_dsp test_virtual_clock test_watterson \
+            test_mercury_prng test_bcast_file test_car_short_msg test_car_deaf_ack \
+            test_ofdm_acq test_ofdm_acq_fold test_acq_fold_switch test_rx_notch test_rx_blanker test_rx_filters_ladder test_ldpc_early_stop test_ldpc_flat test_ldpc_one_decoder test_qam64 test_tx_bpf test_crc_seed test_ui_status test_ui_devices test_ui_ptt_persist test_tx_pacing test_radio_port test_net_probe \
+            test_radio_io_frequency test_mfsk test_rs_erasure test_carousel test_carousel_sim test_car_explore test_car_poll_size test_car_pattern_late test_car_probe_up test_car_rung7 \
+            test_mfsk_harq test_mfsk_modem test_psk_modem test_ctl_modem test_rx_inflight test_pattern_ack_detection \
             test_message_store test_ui_history test_ws_protocol \
-            test_monitor_frame test_hermes_log test_host test_api_host test_bcast_carousel test_bcast_rx_host
+            test_monitor_frame test_rx_diversity test_gw_beacon test_station_id test_hermes_log test_host test_api_host test_bcast_carousel test_bcast_rx_host
+ifneq ($(strip $(CRYPTO_CFLAGS)),)
+TEST_BINS += test_noise_kk test_arq_crypto test_bcast_aead
+endif
 
-.PHONY: all test clean
+# Windows unit tests: the tests below, cross-built with mingw and run under
+# Wine (CI: the ut-windows-wine job in ut.yml).  The Windows build is compiled
+# on every PR but never run otherwise, so this is what exercises the _WIN32
+# paths (os_interop.c's mutex and event waits, among others).
+#
+# Only tests built from .c files alone are listed.  One that links a prebuilt
+# library (FREEDV_LIB, an .o) would rebuild that library with mingw in the
+# tree the native build shares.  Also left out:
+#   test_hermes_log   assumes POSIX paths (/tmp, an absolute path starts '/')
+#   test_bcast_aead, test_noise_kk, test_arq_crypto
+#                     need libsodium, which the cross build does not link
+#   the rest          do not build for Windows as they stand: POSIX-only calls
+#                     (setenv, mkdtemp, poll.h, arpa/inet.h), or a recipe that
+#                     does not link os_interop.c, where MUTEX_LOCK and the
+#                     other Windows sync wrappers live
+#
+# -static goes in through EXTRA_CFLAGS, not LDFLAGS, because some recipes do
+# not use LDFLAGS: without it a test needs mingw's runtime DLLs, and Wine
+# exits with 53 (STATUS_DLL_NOT_FOUND) before printing anything.  mingw's gcc
+# names its output test_foo.exe, so these never overwrite the native binaries.
+WIN_CC ?= x86_64-w64-mingw32-gcc
+WINE ?= wine
+WIN_TEST_BINS = test_ring_buffer test_arq_protocol test_arq_timing test_arq_fsm test_arq_sim test_arq_conn \
+                test_arq_tnc test_cfg_utils test_channel_busy test_cap_recover test_play_recover test_pcm24 \
+                test_resampler test_freedv_harq test_sock_wire test_rtp_wire test_hl2_wire test_hl2_dsp \
+                test_virtual_clock test_watterson test_mercury_prng test_car_short_msg test_car_deaf_ack \
+                test_carousel_sim test_car_poll_size test_car_probe_up test_mfsk test_mfsk_harq test_rs_erasure \
+                test_rx_inflight test_tx_pacing test_radio_port test_radio_io_frequency test_ui_status \
+                test_ui_devices test_ui_ptt_persist test_ui_history test_ws_protocol test_message_store \
+                test_monitor_frame test_gw_beacon test_station_id test_api_host
+
+.PHONY: all test test-windows clean
+
+test-windows:
+	$(MAKE) -B OS=Windows_NT CC=$(WIN_CC) EXTRA_CFLAGS=-static LDFLAGS="-lpthread -lm -lws2_32" \
+	    $(WIN_TEST_BINS)
+	@printf "\n=== Running Windows Unit Tests (Wine) ===\n\n"
+	@fail=0; \
+	for t in $(WIN_TEST_BINS); do \
+		echo "--- Running $$t.exe ---"; \
+		WINEDEBUG=-all $(WINE) ./$$t.exe || fail=1; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "WINDOWS TESTS FAILED"; exit 1; fi
+	@printf "\n=== All Windows Tests Passed ===\n\n"
 
 all: test
 
@@ -81,14 +131,14 @@ all: test
 $(TEST_BINS): $(BUILD_CONFIG)
 
 test: $(TEST_BINS)
-	@echo "\n=== Running Unit Tests ===\n"
+	@printf "\n=== Running Unit Tests ===\n\n"
 	@fail=0; \
 	for t in $(TEST_BINS); do \
 		echo "--- Running $$t ---"; \
 		./$$t || fail=1; \
 	done; \
 	if [ $$fail -ne 0 ]; then echo "TESTS FAILED"; exit 1; fi
-	@echo "\n=== All Tests Passed ===\n"
+	@printf "\n=== All Tests Passed ===\n\n"
 
 # Common module tests
 test_mfsk: modem/test_mfsk.c $(UNITY_SRC) ../common/mercury_prng.c ../modem/mfsk/mfsk.c ../modem/mfsk/mfsk_ofdm.c ../modem/mfsk/mfsk_sync.c ../modem/mfsk/mfsk_ldpc.c ../modem/mfsk/mfsk_ldpc_1_16.c ../modem/mfsk/mfsk_ldpc_2_16.c ../modem/mfsk/mfsk_ldpc_3_16.c ../modem/mfsk/mfsk_ldpc_5_16.c ../modem/mfsk/mfsk_ldpc_8_16.c
@@ -124,12 +174,27 @@ test_arq_protocol: datalink_arq/test_arq_protocol.c $(UNITY_SRC) $(ARQ_STUBS) \
                    ../common/virtual_clock.c ../datalink_arq/arq_protocol.c ../datalink_arq/arith.c
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
 
+# arq_mode_table against the modem's own sample counts and the broadcast path
+test_mode_table: datalink_arq/test_mode_table.c $(UNITY_SRC) ../common/virtual_clock.c \
+                 ../datalink_arq/arq_protocol.c ../datalink_arq/arith.c ../modem/framer.c \
+                 ../modem/freedv/libfreedvdata.a
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
+
 # Monitor-mode frame reporter: a real CALL/CQ/broadcast frame in, the MONITOR
 # line out.  Shares the protocol/framer stubs with the ARQ tests above.
 test_monitor_frame: modem/test_monitor_frame.c $(UNITY_SRC) $(ARQ_STUBS) \
                     ../common/virtual_clock.c ../datalink_arq/arq_protocol.c ../datalink_arq/arith.c \
-                    ../modem/monitor_frame.c
+                    ../modem/monitor_frame.c ../modem/gw_beacon.c ../modem/station_id.c
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+
+# Gateway beacon: frame layout and schedule (discussion #553).
+test_gw_beacon: modem/test_gw_beacon.c $(UNITY_SRC) ../modem/gw_beacon.c
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+
+# Station ID frame: the layout-3 station message (#754).
+test_station_id: modem/test_station_id.c $(UNITY_SRC) ../modem/station_id.c \
+                 ../modem/gw_beacon.c
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
 
 # ARQ timing tests (instrumentation recording)
 test_arq_timing: datalink_arq/test_arq_timing.c $(UNITY_SRC) $(ARQ_STUBS) \
@@ -159,11 +224,26 @@ test_arq_fsm: datalink_arq/test_arq_fsm.c $(UNITY_SRC) $(ARQ_STUBS) \
 test_tcp_interfaces: data_interfaces/test_tcp_interfaces.c $(UNITY_SRC) ../modem/framer.c \
                      ../datalink_arq/arq_tnc.c ../data_interfaces/tcp_interfaces.c \
                      ../common/ring_buffer_posix.c ../common/shm_posix.c ../common/os_interop.c \
-                     ../common/mercury_modes.c
+                     ../common/mercury_modes.c $(ARQ_CRYPTO_SRC)
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ \
 	    data_interfaces/test_tcp_interfaces.c $(UNITY_SRC) ../modem/framer.c \
 	    ../datalink_arq/arq_tnc.c ../common/shm_posix.c ../common/os_interop.c \
-	    ../common/mercury_modes.c $(LDFLAGS)
+	    ../common/mercury_modes.c $(ARQ_CRYPTO_SRC) $(LDFLAGS)
+
+# Noise_KK_25519_ChaChaPoly_SHA256 against the published test vector.
+test_noise_kk: common/test_noise_kk.c common/noise_kk_vectors.h $(UNITY_SRC) \
+               ../common/noise_kk.c ../common/noise_kk.h
+	$(CC) $(CFLAGS) -Icommon -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+
+# Broadcast object encryption, shared with hermes-broadcast's broadcast_daemon.
+test_bcast_aead: datalink_broadcast/test_bcast_aead.c $(UNITY_SRC) \
+                 ../datalink_broadcast/bcast_aead.c ../datalink_broadcast/bcast_aead.h
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+
+# ARQ session encryption: handshake sequencing, records, negotiation, overhead.
+test_arq_crypto: datalink_arq/test_arq_crypto.c $(UNITY_SRC) $(ARQ_CRYPTO_SRC) \
+                 ../common/hermes_log.c ../datalink_arq/arq_crypto.h
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
 
 # Reed-Solomon erasure code of the carousel data plane
 test_rs_erasure: sim/test_rs_erasure.c ../datalink_arq/rs_erasure.c ../datalink_arq/rs_erasure.h $(UNITY_SRC)
@@ -176,6 +256,9 @@ CAROUSEL_SIM_SRC = sim/carousel_sim.c ../datalink_arq/carousel.c ../datalink_arq
                    ../datalink_arq/arq_protocol.c ../datalink_arq/arith.c ../common/virtual_clock.c
 # The rung a short message is asked on, on carousel.c's own static functions
 test_car_short_msg: sim/test_car_short_msg.c ../datalink_arq/carousel.c $(filter-out sim/carousel_sim.c ../datalink_arq/carousel.c,$(CAROUSEL_SIM_SRC)) $(UNITY_SRC)
+	$(CC) $(CFLAGS) -Isim -I../datalink_arq -I../modem/freedv -o $@ $(filter-out ../datalink_arq/carousel.c,$(filter %.c %.a %.o,$^)) $(LDFLAGS)
+
+test_car_deaf_ack: sim/test_car_deaf_ack.c ../datalink_arq/carousel.c $(filter-out sim/carousel_sim.c ../datalink_arq/carousel.c,$(CAROUSEL_SIM_SRC)) $(UNITY_SRC)
 	$(CC) $(CFLAGS) -Isim -I../datalink_arq -I../modem/freedv -o $@ $(filter-out ../datalink_arq/carousel.c,$(filter %.c %.a %.o,$^)) $(LDFLAGS)
 
 # Every loss and sensing-failure pattern up to k on a short transfer
@@ -216,6 +299,9 @@ test_car_poll_size: sim/test_car_poll_size.c ../datalink_arq/carousel.c $(filter
 
 # A receiver does not probe a faster rung from one that has delivered nothing
 test_car_probe_up: sim/test_car_probe_up.c ../datalink_arq/carousel.c $(filter-out sim/carousel_sim.c ../datalink_arq/carousel.c,$(CAROUSEL_SIM_SRC)) $(UNITY_SRC)
+	$(CC) $(CFLAGS) -Isim -I../datalink_arq -I../modem/freedv -o $@ $(filter-out ../datalink_arq/carousel.c,$(filter %.c %.a %.o,$^)) $(LDFLAGS)
+
+test_car_rung7: sim/test_car_rung7.c ../datalink_arq/carousel.c $(filter-out sim/carousel_sim.c ../datalink_arq/carousel.c,$(CAROUSEL_SIM_SRC)) $(UNITY_SRC)
 	$(CC) $(CFLAGS) -Isim -I../datalink_arq -I../modem/freedv -o $@ $(filter-out ../datalink_arq/carousel.c,$(filter %.c %.a %.o,$^)) $(LDFLAGS)
 
 # Two-FSM ARQ simulation harness
@@ -268,7 +354,9 @@ test_cfg_utils: common/test_cfg_utils.c $(UNITY_SRC) \
                 ../common/cfg_utils.c ../radio_io/cm108_ptt.c \
                 ../common/hermes_log.c \
                 ../common/iniparser/iniparser.c ../common/iniparser/dictionary.c
-	$(CC) $(CFLAGS) -I../radio_io -I../audioio -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -I../radio_io -I../audioio \
+	    -DCFG_UTILS_H_PATH='"$(abspath ../common/cfg_utils.h)"' \
+	    -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
 
 # A -L path that cannot be opened must say so, not fail silently.
 test_hermes_log: common/test_hermes_log.c $(UNITY_SRC) ../common/hermes_log.c
@@ -283,7 +371,8 @@ test_arq_reactor_lock: datalink_arq/test_arq_reactor_lock.c $(UNITY_SRC) ../data
                        ../datalink_arq/arq_channels.c ../datalink_arq/arq_trace.c ../datalink_arq/arq_tnc.c \
                        ../common/ring_buffer_posix.c ../common/os_interop.c ../common/shm_posix.c \
                        ../common/virtual_clock.c ../common/hermes_log.c ../common/message_store.c \
-                       ../common/chan.c ../common/queue.c ../modem/framer.c ../modem/freedv/libfreedvdata.a
+                       ../common/chan.c ../common/queue.c ../modem/framer.c ../modem/freedv/libfreedvdata.a \
+                       $(ARQ_CRYPTO_SRC)
 	$(CC) $(CFLAGS) -I../modem/freedv -I.. -o $@ $(filter-out ../datalink_arq/arq.c,$(filter %.c %.a %.o,$^)) $(LDFLAGS)
 
 test_arq_tnc: datalink_arq/test_arq_tnc.c $(UNITY_SRC) ../datalink_arq/arq_tnc.c
@@ -293,11 +382,6 @@ test_arq_tnc: datalink_arq/test_arq_tnc.c $(UNITY_SRC) ../datalink_arq/arq_tnc.c
 test_channel_busy: modem/test_channel_busy.c $(UNITY_SRC) ../modem/channel_busy.c
 	$(CC) $(CFLAGS) -I../modem -I../modem/mfsk -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
-# HARQ combined-decode acceptance gate (drives the real DATAC15 LDPC decoder)
-test_freedv_harq: modem/test_freedv_harq.c $(UNITY_SRC) \
-                  ../modem/freedv/mpdecode_core.c ../modem/freedv/phi0.c \
-                  ../modem/freedv/H_256_768_22.c
-	$(CC) $(CFLAGS) -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 # -x sock wire codec: byte-exact pin of the lockstep frame layout
 test_sock_wire: audioio/test_sock_wire.c $(UNITY_SRC)
 	$(CC) $(CFLAGS) -I../audioio -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
@@ -305,6 +389,12 @@ test_sock_wire: audioio/test_sock_wire.c $(UNITY_SRC)
 # -x rtp wire codec: RTP/PT 125 layout, end packet, ka9q status TLVs
 test_rtp_wire: audioio/test_rtp_wire.c $(UNITY_SRC)
 	$(CC) $(CFLAGS) -I../audioio -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS)
+
+# The extra receiver's input (receive diversity): UDP and RTP over loopback
+test_rx_extra: audioio/test_rx_extra.c $(UNITY_SRC) ../audioio/rx_extra.c ../audioio/rtp_sock.c \
+               ../audioio/resampler.c ../common/ring_buffer_posix.c ../common/os_interop.c \
+               ../common/shm_posix.c ../common/hermes_log.c
+	$(CC) $(CFLAGS) -I../audioio -I../common -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
 # Virtual clock (time base for -x sock); hermes_uptime_ms stubbed in-test
 test_virtual_clock: common/test_virtual_clock.c $(UNITY_SRC) ../common/virtual_clock.c
@@ -343,19 +433,20 @@ test_ui_history: gui_interface/test_ui_history.c $(UNITY_SRC) ../gui_interface/u
 RAPTORQ_SRC = $(wildcard ../datalink_broadcast/raptorq/lib/*.c) \
               $(wildcard ../datalink_broadcast/raptorq/deps/obl/*.c)
 test_bcast_carousel: datalink_broadcast/test_bcast_carousel.c $(UNITY_SRC) \
-                     ../datalink_broadcast/bcast_carousel.c ../datalink_broadcast/bcast_file.c \
+                     ../datalink_broadcast/bcast_carousel.c ../datalink_broadcast/bcast_file.c ../datalink_broadcast/bcast_aead.c \
                      ../common/ring_buffer_posix.c ../common/shm_posix.c ../common/hermes_log.c $(RAPTORQ_SRC)
 	$(CC) $(CFLAGS) -I.. -I../datalink_broadcast -I../datalink_broadcast/raptorq/include \
 	      -I../datalink_broadcast/raptorq/deps -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
 test_bcast_rx_host: datalink_broadcast/test_bcast_rx_host.c $(UNITY_SRC) \
-                    ../datalink_broadcast/bcast_rx_host.c ../datalink_broadcast/bcast_file.c \
+                    ../datalink_broadcast/bcast_rx_host.c ../datalink_broadcast/bcast_file.c ../datalink_broadcast/bcast_aead.c \
                     ../common/ring_buffer_posix.c ../common/shm_posix.c ../common/hermes_log.c $(RAPTORQ_SRC)
 	$(CC) $(CFLAGS) -I.. -I../datalink_broadcast -I../datalink_broadcast/raptorq/include \
 	      -I../datalink_broadcast/raptorq/deps -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
 test_bcast_file: datalink_broadcast/test_bcast_file.c $(UNITY_SRC) \
-                 ../datalink_broadcast/bcast_file.c $(RAPTORQ_SRC)
+                 ../datalink_broadcast/bcast_file.c ../datalink_broadcast/bcast_aead.c \
+                 $(RAPTORQ_SRC)
 	$(CC) $(CFLAGS) -I.. -I../datalink_broadcast -I../datalink_broadcast/raptorq/include \
 	      -I../datalink_broadcast/raptorq/deps -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
@@ -373,8 +464,45 @@ FREEDV_LIB = ../modem/freedv/libfreedvdata.a
 $(FREEDV_LIB):
 	$(MAKE) -C ../modem/freedv
 
+# HARQ combined-decode acceptance gate (drives the real DATAC15 LDPC decoder)
+# Linked as the other freedv tests are: the test, Unity and the library, which
+# holds mpdecode_core, phi0 and the code tables.  (The rule used to compile
+# mpdecode_core.c, phi0.c and a code table next to the library, which links
+# only while no library member needing a symbol that only the archive's own
+# copy defines is pulled in: it now has ldpc_flat.o behind mpdecode_core.o.)
+test_freedv_harq: modem/test_freedv_harq.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_freedv_harq.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
 test_ofdm_acq: modem/test_ofdm_acq.c $(UNITY_SRC) $(FREEDV_LIB)
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_ofdm_acq.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+test_ofdm_acq_fold: modem/test_ofdm_acq_fold.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_ofdm_acq_fold.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+# The automatic carrier notch (modem/rx_notch.c).
+test_rx_notch: modem/test_rx_notch.c ../modem/rx_notch.c ../modem/rx_notch.h $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/freedv -o $@ $(filter %.c %.a,$^) $(LDFLAGS) -lm
+
+# The impulse noise blanker (modem/rx_blanker.c).
+test_rx_blanker: modem/test_rx_blanker.c ../modem/rx_blanker.c ../modem/rx_blanker.h $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/freedv -o $@ $(filter %.c %.a,$^) $(LDFLAGS) -lm
+
+test_ldpc_early_stop: modem/test_ldpc_early_stop.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_ldpc_early_stop.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+test_acq_fold_switch: modem/test_acq_fold_switch.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/freedv -o $@ modem/test_acq_fold_switch.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+test_qam64: modem/test_qam64.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_qam64.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+# The flat LDPC decoder: every kernel this CPU runs against the stock decoder,
+# bit for bit, on every code; and the decoder behind its switch on real bursts.
+test_ldpc_flat: modem/test_ldpc_flat.c modem/fp_exact.h modem/ldpc_stock_ref.c modem/ldpc_stock_ref.h $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_ldpc_flat.c modem/ldpc_stock_ref.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
+
+test_ldpc_one_decoder: modem/test_ldpc_one_decoder.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/freedv -o $@ modem/test_ldpc_one_decoder.c ../modem/modem_freedv.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
 
 test_tx_bpf: modem/test_tx_bpf.c $(UNITY_SRC) $(FREEDV_LIB)
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_tx_bpf.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
@@ -383,6 +511,10 @@ test_crc_seed: modem/test_crc_seed.c $(UNITY_SRC) $(FREEDV_LIB)
 	$(CC) $(CFLAGS) -I../modem/freedv -o $@ modem/test_crc_seed.c $(UNITY_SRC) $(FREEDV_LIB) $(LDFLAGS) -lm
 
 # TX burst pacing (pure header; simulated coarse timer, no sleeping).
+# Receive diversity's duplicate filter (#532): pure logic, no audio or ARQ.
+test_rx_diversity: modem/test_rx_diversity.c $(UNITY_SRC) ../modem/rx_diversity.c ../modem/rx_diversity.h
+	$(CC) $(CFLAGS) -I../modem -o $@ modem/test_rx_diversity.c ../modem/rx_diversity.c $(UNITY_SRC) $(LDFLAGS)
+
 # tx_pacing.h is a PREREQUISITE: the logic under test lives entirely in the
 # header, so without it make will not relink and the mutation check silently
 # re-runs the previous binary.
@@ -465,6 +597,19 @@ test_rx_inflight: modem/test_rx_inflight.c $(UNITY_SRC)
 test_mfsk_modem: modem/test_mfsk_modem.c $(UNITY_SRC) ../modem/modem_mfsk.c $(MFSK_SRC) $(FREEDV_LIB)
 	$(CC) $(CFLAGS) -I../modem -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
+# PSK modem backend (round trip through the vtable, CRC seed, noise)
+test_psk_modem: modem/test_psk_modem.c $(UNITY_SRC) ../modem/modem_psk.c ../modem/psk/mpsk.c $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/psk -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
+
+# The notch against the PSK, MFSK, BW500 and BW2750 rungs, each through its backend.
+test_rx_filters_ladder: modem/test_rx_filters_ladder.c ../modem/rx_notch.c ../modem/rx_notch.h $(UNITY_SRC) \
+           ../modem/modem_mfsk.c $(MFSK_SRC) ../modem/modem_psk.c ../modem/psk/mpsk.c $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/psk -I../modem/freedv -o $@ $(filter %.c %.a,$^) $(LDFLAGS) -lm
+
+# The control plane's codec (control mode and the short control frame)
+test_ctl_modem: modem/test_ctl_modem.c $(UNITY_SRC) ../modem/modem_ctl.c ../modem/modem_freedv.c ../modem/modem_psk.c ../modem/psk/mpsk.c $(FREEDV_LIB)
+	$(CC) $(CFLAGS) -I../modem -I../modem/psk -I../modem/freedv -o $@ $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
+
 # Pattern ACK DSP (mfsk_pattern_tx/detect: noise rejects, real detects)
 test_pattern_ack_detection: modem/test_pattern_ack_detection.c $(UNITY_SRC) \
            ../modem/modem_mfsk.c $(MFSK_SRC) $(FREEDV_LIB)
@@ -490,7 +635,7 @@ test_ui_ptt_persist: gui_interface/test_ui_ptt_persist.c $(UNITY_SRC) \
 	    $(filter %.c %.a %.o,$^) $(LDFLAGS) -lm
 
 clean:
-	rm -f $(TEST_BINS) *.d
+	rm -f $(TEST_BINS) *.exe *.d
 
 # Pull in the header dependencies generated by -MMD (see config.mk).  Each test
 # binary is compiled+linked in one step, so -MMD writes a .d named after the

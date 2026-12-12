@@ -36,6 +36,7 @@
 #include "mercury_version.h"
 #include "modem.h"
 #include "modem_mfsk.h"
+#include "modem_psk.h"
 #include "solo/protocol_plugin.h"
 #include "tcp_interfaces.h"
 
@@ -66,7 +67,7 @@ static const char kMercuryIconSvg[] =
 
 static const char kMercuryOptionsSchemaJson[] =
     "["
-    "{\"key\":\"bandwidth_hz\",\"type\":\"enum\",\"values\":[\"500\",\"2300\",\"2750\"],\"default\":\"2300\",\"description\":\"Default Mercury HF channel bandwidth in Hz\"}"
+    "{\"key\":\"bandwidth_hz\",\"type\":\"enum\",\"values\":[\"500\",\"2300\",\"2750\"],\"default\":\"2300\",\"description\":\"Default MercuryV2 HF channel bandwidth in Hz\"}"
     "]";
 
 typedef struct {
@@ -287,22 +288,26 @@ static void sync_calls(MercuryProtoState *st, const char *call,
 static const char *mode_name_short(int mode)
 {
     switch (mode) {
-    case FREEDV_MODE_DATAC16:   return "mercury-datac16";
-    case FREEDV_MODE_DATAC15:   return "mercury-datac15";
-    case FREEDV_MODE_DATAC4:    return "mercury-datac4";
-    case FREEDV_MODE_DATAC3:    return "mercury-datac3";
-    case FREEDV_MODE_DATAC1:    return "mercury-datac1";
-    case FREEDV_MODE_DATAC17:   return "mercury-datac17";
-    case FREEDV_MODE_QAM16C2:   return "mercury-qam16c2";
-    case FREEDV_MODE_DATAC17W:  return "mercury-datac17w";
-    case FREEDV_MODE_QAM16C2W:  return "mercury-qam16c2w";
-    case FREEDV_MODE_DATAN1:    return "mercury-datan1";
-    case FREEDV_MODE_QAM16N1:   return "mercury-qam16n1";
-    case FREEDV_MODE_QAM16N2:   return "mercury-qam16n2";
-    case MERCURY_MODE_MFSK:     return "mercury-mfsk";
-    case MERCURY_MODE_MFSK_N32: return "mercury-mfsk500";
-    case MERCURY_MODE_MFSK_W2:  return "mercury-mfsk2k";
-    default:                    return "mercury";
+    case FREEDV_MODE_DATAC16:   return "MercuryV2-datac16";
+    case FREEDV_MODE_DATAC15:   return "MercuryV2-datac15";
+    case FREEDV_MODE_DATAC4:    return "MercuryV2-datac4";
+    case FREEDV_MODE_DATAC3:    return "MercuryV2-datac3";
+    case FREEDV_MODE_DATAC1:    return "MercuryV2-datac1";
+    case FREEDV_MODE_DATAC17:   return "MercuryV2-datac17";
+    case FREEDV_MODE_QAM16C2:   return "MercuryV2-qam16c2";
+    case FREEDV_MODE_DATAC17W:  return "MercuryV2-datac17w";
+    case FREEDV_MODE_QAM16C2W:  return "MercuryV2-qam16c2w";
+    case FREEDV_MODE_DATAN1:    return "MercuryV2-datan1";
+    case FREEDV_MODE_QAM16N1:   return "MercuryV2-qam16n1";
+    case FREEDV_MODE_QAM16N2:   return "MercuryV2-qam16n2";
+    case MERCURY_MODE_MFSK:     return "MercuryV2-mfsk";
+    case MERCURY_MODE_MFSK_N32: return "MercuryV2-mfsk500";
+    case MERCURY_MODE_MFSK_W2:  return "MercuryV2-mfsk2k";
+    case FREEDV_MODE_QAM64C2:   return "MercuryV2-qam64c2";
+    case FREEDV_MODE_QAM64C2W:  return "MercuryV2-qam64c2w";
+    case MERCURY_MODE_PSK3:     return "MercuryV2-psk3";
+    case MERCURY_MODE_PSKC:     return "MercuryV2-pskc";
+    default:                    return MERCURY_SOLO_DISPLAY_NAME;
     }
 }
 
@@ -692,13 +697,16 @@ static int mercury_proto_session_snr(const void *state, double *snr_out)
 static size_t mercury_proto_list_modes(const void *state, int bw_cap, char *out, size_t cap)
 {
     (void)state;
+    /* The control frames, then each bandwidth's ladder (LADDER_* in
+     * datalink_arq/carousel.c), the 2300 and 2750 Hz ones together. */
     static const char kNarrow[] =
-        "mercury-mfsk500\nmercury-datac16\nmercury-datac15\nmercury-datac4\n"
-        "mercury-datac3\nmercury-datan1\nmercury-qam16n1\nmercury-qam16n2\n";
+        "MercuryV2-datac16\nMercuryV2-mfsk500\nMercuryV2-datac15\nMercuryV2-datac4\n"
+        "MercuryV2-datac3\nMercuryV2-datan1\nMercuryV2-qam16n1\nMercuryV2-qam16n2\n";
     static const char kWide[] =
-        "mercury-mfsk\nmercury-mfsk2k\nmercury-datac16\nmercury-datac15\n"
-        "mercury-datac4\nmercury-datac3\nmercury-datac1\nmercury-datac17\n"
-        "mercury-qam16c2\nmercury-datac17w\nmercury-qam16c2w\n";
+        "MercuryV2-datac16\nMercuryV2-pskc\nMercuryV2-mfsk\nMercuryV2-mfsk2k\n"
+        "MercuryV2-psk3\nMercuryV2-datac3\nMercuryV2-datac1\nMercuryV2-datac17\n"
+        "MercuryV2-qam16c2\nMercuryV2-qam64c2\nMercuryV2-datac17w\nMercuryV2-qam16c2w\n"
+        "MercuryV2-qam64c2w\n";
     const char *src = (bw_cap >= 0 && bw_cap <= 1) ? kNarrow : kWide;
     size_t len = strlen(src);
     if (!out || cap == 0u)
@@ -873,7 +881,7 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     MERCURY_SOLO_DISPLAY_NAME,
     MERCURY_VERSION,
     MERCURY_SOLO_LICENSE,
-    "Rhizomatica Mercury HF OFDM/MFSK adaptive Carousel ARQ + broadcast modem (500/2300/2750 Hz)",
+    "MercuryV2, Rhizomatica's HF OFDM/MFSK adaptive Carousel ARQ + broadcast modem (500/2300/2750 Hz)",
     kMercuryIconSvg,
     SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_BROADCAST | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE,
     kMercuryOptionsSchemaJson,

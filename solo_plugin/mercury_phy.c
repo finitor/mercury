@@ -47,9 +47,9 @@ typedef struct {
 } MercuryModeSpec;
 
 static const MercuryModeSpec kMercuryModes[MERCURY_PHY_N_MODES] = {
-    { MERCURY_SOLO_ID_DATAC16, FREEDV_MODE_DATAC16, 0u, 0u,  14u, "mercury-datac16" },
-    { MERCURY_SOLO_ID_DATAC3,  FREEDV_MODE_DATAC3,  0u, 0u, 126u, "mercury-datac3"  },
-    { MERCURY_SOLO_ID_DATAC1,  FREEDV_MODE_DATAC1,  2u, 0u, 510u, "mercury-datac1"  },
+    { MERCURY_SOLO_ID_DATAC16, FREEDV_MODE_DATAC16, 0u, 0u,  14u, "MercuryV2-datac16" },
+    { MERCURY_SOLO_ID_DATAC3,  FREEDV_MODE_DATAC3,  0u, 0u, 126u, "MercuryV2-datac3"  },
+    { MERCURY_SOLO_ID_DATAC1,  FREEDV_MODE_DATAC1,  2u, 0u, 510u, "MercuryV2-datac1"  },
 };
 
 typedef struct {

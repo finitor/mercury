@@ -5,6 +5,7 @@
 #include "arq_protocol.h"
 #include "freedv_api.h"
 #include "modem_mfsk.h"   /* MERCURY_MODE_MFSK */
+#include "modem_psk.h"    /* MERCURY_MODE_PSK3 */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,10 @@ static double mode_cliff_db(int freedv_mode)
 {
     switch (freedv_mode)
     {
+    /* rung 7, 64-QAM: ~4.5 dB over the 16-QAM rungs in burst S/N (white
+     * noise and CCIR Good, utils/rung_sweep 2026-12-04) */
+    case FREEDV_MODE_QAM64C2: return 17.5;
+    case FREEDV_MODE_QAM64C2W: return 18.5;
     case FREEDV_MODE_QAM16C2: return 13.0;
     case FREEDV_MODE_DATAC17: return  8.0;
     /* the 2.0 bandwidth ladders, by what rung_sweep measured against the
@@ -62,6 +67,8 @@ static double mode_cliff_db(int freedv_mode)
      * at -14.1 dB against the 1 kHz floor's -11.1 (mfsk_channel_sweep) */
     case MERCURY_MODE_MFSK_N32: return -16.0;
     case MERCURY_MODE_MFSK_W2:  return -10.0;   /* the floor + 3 dB (twice the rate) */
+    case MERCURY_MODE_PSK3:     return -3.0;    /* 90 % at -3.1 dB carrier S/N (psk_sweep) */
+    case ARQ_CONTROL_MODE_FAST: return -3.0;    /* 90 % at -2 dB carrier S/N (psk_sweep pskc) */
     case SIM_MODE_PATTERN: {  /* ~10 dB below DATAC16 (mfsk-margin) */
         /* SIM_PATTERN_CLIFF: utils/pattern_probe measures the real detector
          * at 50 % near -14.5 dB, -14 with a +25 Hz offset. */

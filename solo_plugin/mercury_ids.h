@@ -21,8 +21,10 @@
 #define MERCURY_SOLO_ID_DATAC1    MERCURY_SOLO_CANONICAL_ID(3u, 0u)  /* 0x6030: 510 B fast OFDM */
 
 #define MERCURY_SOLO_PHY_NAME      "mercury-ofdm-phy"
+/* The ID Solo saves in settings and matches on; not a name for people. */
 #define MERCURY_SOLO_PROTO_NAME    "mercury"
-#define MERCURY_SOLO_DISPLAY_NAME  "Mercury"
+/* The name Solo's pages show.  The mode names start with it too. */
+#define MERCURY_SOLO_DISPLAY_NAME  "MercuryV2"
 #define MERCURY_SOLO_LICENSE       "GPL-3.0-or-later"
 
 #endif /* MERCURY_SOLO_IDS_H */

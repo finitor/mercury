@@ -80,9 +80,12 @@ screen.jpg
 
 # utils build outputs
 utils/watterson_test
+utils/mercury_keygen
 utils/acquire_vs_decode
 utils/resampler_bench
 utils/rxcost_bench
+utils/ldpc_speed
+utils/gen_phi0_lut
 
 # Compiler-generated header dependency files (-MMD)
 *.d
@@ -127,3 +130,6 @@ sailfish/.gl/
 # Solo Chameleon plugin build outputs
 solo_plugin/build/
 solo_plugin/build-w64/
+
+# TLC state and output (make tla)
+specs/.tlc/

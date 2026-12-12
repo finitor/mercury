@@ -43,6 +43,8 @@ jobs:
             libhamlib-dev \
             libhamlib-utils \
             libssl-dev \
+            libsodium-dev \
+            libfftw3-dev \
             openssl \
             pkg-config \
             python3 \
@@ -140,6 +142,8 @@ jobs:
             libasound2-dev \
             libhamlib-dev \
             libssl-dev \
+            libsodium-dev \
+            libfftw3-dev \
             pkg-config \
             golang-go
 

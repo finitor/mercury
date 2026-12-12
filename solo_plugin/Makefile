@@ -54,6 +54,7 @@ BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibi
                -I$(ROOT) \
                -I$(ROOT)/modem/freedv \
                -I$(ROOT)/modem/mfsk \
+               -I$(ROOT)/modem/psk \
                -I$(ROOT)/modem \
                -I$(ROOT)/datalink_broadcast \
                -I$(ROOT)/data_interfaces \
@@ -96,7 +97,10 @@ FREEDV_FILES := \
 	H_128_256_5.c H_2064_516_sparse.c H_4096_8192_3d.c H_16200_9720.c H_IRA_3072_2304.c \
 	H_IRA_3072_2048.c H_IRA_3072_1536.c H_IRA_2048_1024.c H_16200_6480.c H_16200_7200.c \
 	H_16200_10800.c H_16200_11880.c H_16200_12600.c H_1024_2048_4f.c \
-	H_212_158.c phi0.c gp_interleaver.c modem_stats.c
+	H_IRA_2172_1080.c H_IRA_648_128.c H_IRA_4164_2072.c H_IRA_5520_2752.c \
+	H_212_158.c phi0.c gp_interleaver.c modem_stats.c \
+	ldpc_flat.c ldpc_phi0_lut.c ldpc_simd_layout.c ldpc_simd_sse2.c ldpc_simd_avx2.c \
+	ldpc_simd_avx512.c ldpc_simd_neon.c
 
 FREEDV_SRCS := $(addprefix $(ROOT)/modem/freedv/,$(FREEDV_FILES))
 FREEDV_OBJS := $(patsubst $(ROOT)/%.c,$(OBJ_DIR)/%.o,$(FREEDV_SRCS))
@@ -130,6 +134,7 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/common/mercury_cli.c \
 	$(ROOT)/common/mercury_modes.c \
 	$(ROOT)/common/message_store.c \
+	$(ROOT)/common/noise_kk.c \
 	$(ROOT)/datalink_arq/arq.c \
 	$(ROOT)/datalink_arq/arq_trace.c \
 	$(ROOT)/datalink_arq/arq_tnc.c \
@@ -139,6 +144,7 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/datalink_arq/arq_protocol.c \
 	$(ROOT)/datalink_arq/arq_timing.c \
 	$(ROOT)/datalink_arq/arq_modem.c \
+	$(ROOT)/datalink_arq/arq_crypto.c \
 	$(ROOT)/datalink_arq/carousel.c \
 	$(ROOT)/datalink_arq/rs_erasure.c \
 	$(ROOT)/datalink_broadcast/broadcast.c \
@@ -146,10 +152,14 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/datalink_broadcast/bcast_file.c \
 	$(ROOT)/datalink_broadcast/bcast_carousel.c \
 	$(ROOT)/datalink_broadcast/bcast_rx_host.c \
+	$(ROOT)/datalink_broadcast/bcast_aead.c \
 	$(RAPTORQ_SRCS) \
 	$(ROOT)/modem/modem.c \
 	$(ROOT)/modem/modem_freedv.c \
 	$(ROOT)/modem/modem_mfsk.c \
+	$(ROOT)/modem/modem_psk.c \
+	$(ROOT)/modem/modem_ctl.c \
+	$(ROOT)/modem/psk/mpsk.c \
 	$(ROOT)/modem/mfsk/mfsk.c \
 	$(ROOT)/modem/mfsk/mfsk_ofdm.c \
 	$(ROOT)/modem/mfsk/mfsk_sync.c \
@@ -162,6 +172,11 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/modem/framer.c \
 	$(ROOT)/modem/channel_busy.c \
 	$(ROOT)/modem/monitor_frame.c \
+	$(ROOT)/modem/rx_notch.c \
+	$(ROOT)/modem/rx_blanker.c \
+	$(ROOT)/modem/rx_diversity.c \
+	$(ROOT)/modem/gw_beacon.c \
+	$(ROOT)/modem/station_id.c \
 	$(FREEDV_SRCS) \
 	$(ROOT)/data_interfaces/tcp_interfaces.c \
 	$(ROOT)/data_interfaces/net.c \
@@ -236,9 +251,21 @@ $(OBJ_DIR)/gui_interface/fyne-ui/engine/mercury_bridge.o: $(ROOT)/gui_interface/
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) $(RAPTORQ_INC) -c $< -o $@
 
+# The LDPC decoder's SIMD kernels, one object per instruction set, flagged as in
+# modem/freedv/Makefile: ldpc_flat.c picks among them at run time, a kernel not
+# meant for this machine compiles empty, and no multiply-add may be fused (the
+# results must match the plain decoder's).
+$(OBJ_DIR)/modem/freedv/ldpc_simd_%.o: EXTRA_CFLAGS = -ffp-contract=off
+TARGET_MACHINE := $(shell $(CC) -dumpmachine)
+ifneq ($(and $(filter x86_64% i386% i486% i586% i686%,$(TARGET_MACHINE)),$(if $(findstring apple,$(TARGET_MACHINE)),,1)),)
+$(OBJ_DIR)/modem/freedv/ldpc_simd_sse2.o: EXTRA_CFLAGS = -ffp-contract=off -msse2
+$(OBJ_DIR)/modem/freedv/ldpc_simd_avx2.o: EXTRA_CFLAGS = -ffp-contract=off -mavx2
+$(OBJ_DIR)/modem/freedv/ldpc_simd_avx512.o: EXTRA_CFLAGS = -ffp-contract=off -mavx512f
+endif
+
 $(OBJ_DIR)/%.o: $(ROOT)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_CFLAGS) -c $< -o $@
+	$(CC) $(BASE_CFLAGS) $(EXTRA_CFLAGS) -c $< -o $@
 
 $(PHY_LIB): $(PHY_OBJS)
 	@mkdir -p $(BUNDLE_DIR)

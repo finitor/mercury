@@ -64,6 +64,9 @@
 #define CFG_KEY_PTT_LINE            "ptt:line"
 #define CFG_KEY_PTT_INVERT          "ptt:invert"
 #define CFG_KEY_PTT_CM108_GPIO      "ptt:cm108_gpio"
+#define CFG_KEY_PTT_GPIO_CHIP       "ptt:gpio_chip"
+#define CFG_KEY_PTT_GPIO_LINE       "ptt:gpio_line"
+#define CFG_KEY_PTT_GPIO_INVERT     "ptt:gpio_invert"
 #define CFG_KEY_PTT_HAMLIB_MODEL    "ptt:hamlib_model"
 #define CFG_KEY_PTT_HAMLIB_SPEED    "ptt:hamlib_serial_speed"
 #define CFG_KEY_PTT_HAMLIB_CONF     "ptt:hamlib_conf"
@@ -72,6 +75,10 @@
 #define CFG_KEY_TX_GAIN_DB          "audio:tx_gain_db"
 #define CFG_KEY_TX_DELAY_MS         "audio:tx_delay_ms"
 #define CFG_KEY_PULSE_KEEPALIVE     "audio:pulse_keepalive"
+#define CFG_KEY_RX_NOTCH            "audio:rx_notch"
+#define CFG_KEY_RX_BLANKER          "audio:rx_blanker"
+#define CFG_KEY_RX_EARLY_STOP       "audio:rx_early_stop"
+#define CFG_KEY_RX_ACQ_FOLD         "audio:rx_acq_fold"
 #define CFG_KEY_TNC_KEEPALIVE_S     "tnc:keepalive_s"
 #define CFG_KEY_TNC_BUFFER_REPORT_MS "tnc:buffer_report_ms"
 #define CFG_KEY_TNC_ABSORB_IDLE_DISCONNECT_S "tnc:absorb_idle_disconnect_s"
@@ -79,6 +86,8 @@
 #define CFG_KEY_ARQ_SILENCE_FALLBACK_S        "arq:silence_fallback_s"
 #define CFG_KEY_ARQ_CALL_MAX_S                "arq:call_max_s"
 #define CFG_KEY_ARQ_CALL_MFSK500              "arq:call_mfsk500"
+#define CFG_KEY_ARQ_ANSWER_BW500              "arq:answer_bw500"
+#define CFG_KEY_ARQ_RUNG7                     "arq:rung7"
 #define CFG_KEY_ARQ_MFSK_TX_ONLY              "arq:mfsk_tx_only"
 #define CFG_KEY_ARQ_MAX_KEYDOWN_S             "arq:max_keydown_s"
 #define CFG_KEY_BUSY_DETECT                   "channel:busy_detect"
@@ -90,6 +99,25 @@
 #define CFG_KEY_STORE_ENABLED                 "store:enabled"
 #define CFG_KEY_STORE_PATH                    "store:path"
 #define CFG_KEY_STORE_MAX_MESSAGES            "store:max_messages"
+#define CFG_KEY_DIV_ENABLED         "diversity:enabled"
+#define CFG_KEY_DIV_UDP_PORT        "diversity:udp_port"
+#define CFG_KEY_DIV_UDP_BIND        "diversity:udp_bind"
+#define CFG_KEY_DIV_RATE            "diversity:sample_rate"
+#define CFG_KEY_DIV_CHANNELS        "diversity:channels"
+#define CFG_KEY_DIV_DELAY_MS        "diversity:delay_ms"
+#define CFG_KEY_DIV_INPUT           "diversity:input"
+#define CFG_KEY_DIV_RTP_GROUP       "diversity:rtp_group"
+#define CFG_KEY_DIV_RTP_IFACE       "diversity:rtp_iface"
+#define CFG_KEY_DIV_RTP_PORT        "diversity:rtp_port"
+#define CFG_KEY_DIV_RTP_SSRC        "diversity:rtp_ssrc"
+#define CFG_KEY_BEACON_ENABLE                 "beacon:enable"
+#define CFG_KEY_BEACON_INTERVAL_S             "beacon:interval_s"
+#define CFG_KEY_BEACON_GRID                   "beacon:grid"
+#define CFG_KEY_BEACON_FREQUENCY_HZ           "beacon:frequency_hz"
+#define CFG_KEY_BEACON_SERVICES               "beacon:services"
+#define CFG_BEACON_INTERVAL_DEFAULT_S         900   /* = GW_BEACON_INTERVAL_*_S */
+#define CFG_BEACON_INTERVAL_MIN_S             300   /* a floor, not a default */
+#define CFG_BEACON_INTERVAL_MAX_S             14400
 #define CFG_KEY_HL2_FREQUENCY_HZ    "hl2:frequency_hz"
 #define CFG_KEY_HL2_RX_GAIN_DB      "hl2:rx_gain_db"
 #define CFG_KEY_HL2_TX_DRIVE        "hl2:tx_drive"
@@ -97,6 +125,18 @@
 
 /* Max stored callsign length incl. NUL — matches CALLSIGN_MAX_SIZE (arq.h). */
 #define CFG_CALLSIGN_MAX_SIZE 16
+/* ARQ session encryption (datalink_arq/arq_crypto.h).  Off by default:
+ * amateur rules forbid encryption in many places.  The paths are the ones the
+ * HERMES installer writes; they are config keys, not constants, so a station
+ * can run as a normal user or on a system where /etc/mercury does not exist. */
+#define CFG_KEY_CRYPTO_MODE                   "crypto:mode"
+#define CFG_KEY_CRYPTO_KEY_FILE               "crypto:key_file"
+#define CFG_KEY_CRYPTO_PEERS_DIR              "crypto:peers_dir"
+#define CFG_KEY_CRYPTO_BROADCAST_KEY_FILE     "crypto:broadcast_key_file"
+
+#define CFG_CRYPTO_DEFAULT_KEY_FILE           "/etc/mercury/station.key"
+#define CFG_CRYPTO_DEFAULT_PEERS_DIR          "/etc/mercury/peers"
+#define CFG_CRYPTO_DEFAULT_BROADCAST_KEY_FILE "/etc/mercury/broadcast.key"
 
 /* Holds all values read from the init configuration file */
 typedef struct {
@@ -105,6 +145,10 @@ typedef struct {
     bool     tls_enabled;           /* false = ws, true = wss */
     char     tls_cert[512];         /* PEM certificate chain, wss only */
     char     tls_key[512];          /* PEM private key, wss only */
+    char     crypto_mode[16];       /* "off" | "optional" | "required" */
+    char     crypto_key_file[512];
+    char     crypto_peers_dir[512];
+    char     crypto_broadcast_key_file[512];
     bool     waterfall_enabled;
     ptt_config_t ptt;               /* selected PTT method and backend config */
     char     input_device[512];
@@ -144,6 +188,12 @@ typedef struct {
                                          * on the 500 Hz MFSK (27 s frames).
                                          * Default true; false suits calling
                                          * scanning gateways.                */
+    bool     answer_bw500;              /* ARQ: answer CALLs that advertise
+                                         * 500 Hz.  Default true; false for
+                                         * stations in the US ACDS segments. */
+    bool     rung7;                     /* ARQ: ask for rung 7 (64-QAM) when
+                                         * receiving.  Default false; a peer
+                                         * that asks is still sent it.       */
     bool     mfsk_tx_only;              /* ARQ: transmit MFSK only (FSK-only
                                          * radios).  Default false.          */
     int      max_keydown_s;             /* ARQ: longest carousel round asked
@@ -162,6 +212,23 @@ typedef struct {
     bool     pulse_keepalive;       /* PulseAudio: keep playback fed with
                                     * silence between transmissions (#591);
                                     * costs idle CPU, so off by default. */
+    bool     rx_notch;              /* Automatic notch for steady carriers in
+                                    * the captured audio, before every
+                                    * decoder.  false (default): the audio
+                                    * reaches the decoders as always. */
+    bool     rx_blanker;            /* Impulse noise blanker before every
+                                    * decoder (docs/RX-BLANKER-FINDINGS.md).
+                                    * false (default): off. */
+    bool     rx_early_stop;         /* Abandon LDPC decodes that are going
+                                    * nowhere (DATAC1 only).  false
+                                    * (default) runs every decode to its
+                                    * limit, as always. */
+    bool     rx_acq_fold;           /* Cheaper OFDM burst acquisition search
+                                    * (docs/ACQ-FOLD-FINDINGS.md): the same
+                                    * decisions as the stock search except
+                                    * where two candidates tie to within
+                                    * floating-point rounding.  false
+                                    * (default): the stock search. */
     int      tnc_keepalive_s;       /* IAMALIVE interval on the TNC control
                                     * port. Default 60, clamped 5..600.   */
     int      tnc_buffer_report_ms;  /* BUFFER report interval on the TNC
@@ -192,6 +259,17 @@ typedef struct {
                                      * (platform data dir).                    */
     int      store_max_messages;    /* In-memory history ring capacity.
                                      * Default 500, clamped 1..10000.          */
+    /* [beacon]: the gateway beacon (modem/gw_beacon.h, discussion #553). */
+    bool     beacon_enabled;        /* Default false (opt-in).                */
+    int      beacon_interval_s;     /* Default 900; below 300 reads as 300,
+                                     * above 14400 as 14400.                  */
+    char     beacon_grid[8];        /* Maidenhead, 4 or 6 characters; "" =
+                                     * none.                                  */
+    uint32_t beacon_frequency_hz;   /* Dial frequency to announce; 0 = read
+                                     * the radio's (CAT), or unknown.         */
+    char     beacon_services[64];   /* Services offered, "rms,p2p" style (see
+                                     * gw_beacon_services_parse); "" = not
+                                     * said.                                  */
     /* -x hl2 (a Hermes-Lite 2 on the network; the radio's address is the
      * input device). */
     uint32_t hl2_frequency_hz;      /* dial frequency, USB. 0 = unset: the
@@ -201,6 +279,26 @@ typedef struct {
                                      * 0.5 dB). Default 128.                 */
     bool     hl2_pa;                /* the 5 W PA; off = the low-power
                                      * output. Default true.                 */
+    /* Receive diversity (#532, docs/RX-DIVERSITY.md): an extra receiver's
+     * audio, raw S16LE over UDP or RTP S16BE, decoded alongside the main
+     * radio. */
+    bool     div_enabled;           /* Default false: nothing changes.      */
+    int      div_udp_port;          /* Default 7355 (GQRX's).               */
+    char     div_udp_bind[64];      /* Default "" = every interface.        */
+    int      div_rate;              /* Stream rate, Hz. Default 48000.      */
+    int      div_channels;          /* 1 (default) or 2 (left used).        */
+    int      div_delay_ms;          /* Assumed delay behind the main radio
+                                     * until one is measured. Default 300,
+                                     * clamped 0..5000.                      */
+    char     div_input[8];          /* "udp" (default, GQRX) or "rtp"
+                                     * (ka9q-radio, radiod).                 */
+    char     div_rtp_group[128];    /* rtp: multicast group or unicast
+                                     * address, numeric or a name.           */
+    char     div_rtp_iface[32];     /* rtp: interface to join on; "" = the
+                                     * system's choice.                      */
+    int      div_rtp_port;          /* rtp: data port. Default 5004.        */
+    uint32_t div_rtp_ssrc;          /* rtp: only this sender; 0 (default) =
+                                     * the first heard.                      */
 } mercury_config;
 
 /* Load configuration from an INI file into |cfg|.
@@ -209,13 +307,48 @@ typedef struct {
  * Returns true on success, false if the file cannot be parsed. */
 bool cfg_read(mercury_config *cfg, const char *ini_path);
 
+/* The three TCP ports' usable ranges, in one place, so the file (cfg_read)
+ * and the flags (-U, -p, -b) refuse the same values (the #746 review's
+ * helper): ui_port takes 0 as "the default"; the ARQ base tops at 65534
+ * because its data port is base+1. */
+typedef enum {
+    CFG_PORT_UI,         /* 0..65535 */
+    CFG_PORT_ARQ_BASE,   /* 1..65534 */
+    CFG_PORT_BROADCAST   /* 1..65535 */
+} cfg_port_which;
+
+/* In range for |which|? */
+bool cfg_port_ok(long port, cfg_port_which which);
+
+/* Log, one line a key, what the file at |ini_path| sets, and how that differs
+ * from what the daemon runs with (|cfg|: the defaults, the file, then the
+ * command line).  A key at its built-in default logs at DEBUG, the others at
+ * INFO; a key a flag replaced, and one cfg_read did not take as written, says
+ * what is in use; a key this version no longer reads, and one it never read (a
+ * typo, or one with no [section] header), is named at WARN.  A key the file
+ * does not write but whose value in use differs from what the file leaves it
+ * at (a flag, or the UI) is logged at INFO as set at startup; a file that
+ * cannot be re-read, or that no longer reads as it did, warns that it does
+ * not name them.  |ini_path| NULL: no file, and only those are logged --
+ * nothing at all on the defaults alone.
+ * Call it once the logger is up (mercury_engine_init does). */
+void cfg_log_settings(const char *ini_path, const mercury_config *cfg);
+
 /* The name of the k-th [arq] key this version no longer reads (bit k of
  * mercury_config.removed_keys), or NULL past the last one. */
 const char *cfg_removed_key_name(int k);
 
 /* Write |cfg| to an INI file at |ini_path|.
- * Returns true on success, false if the file cannot be written. */
+ * Returns true on success, false if the file cannot be opened or a write or
+ * the final flush fails (a full disk).  On false the file may be truncated. */
 bool cfg_write(const mercury_config *cfg, const char *ini_path);
+
+/* Create |ini_path| as a template: every setting cfg_write knows, at its
+ * built-in default, commented out, under a header saying how to use it.  A
+ * file of only comments reads as the defaults, so the defaults keep following
+ * the version run.  Never replaces a file: false when one is already there,
+ * or on any error (a partial file is removed). */
+bool cfg_write_template(const char *ini_path);
 
 /* Populate |cfg| with compile/runtime defaults. Call before cfg_read(). */
 void cfg_set_defaults(mercury_config *cfg);

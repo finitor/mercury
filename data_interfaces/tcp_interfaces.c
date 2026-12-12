@@ -45,6 +45,7 @@
 
 #include "tcp_interfaces.h"
 #include "arq_tnc.h"
+#include "arq_crypto.h"
 #include <errno.h>
 #include <string.h>
 #include "ring_buffer_posix.h"
@@ -59,6 +60,7 @@
 #include "radio_io.h"
 #include "modem.h"
 #include "message_store.h"
+#include "mercury_version.h"
 
 static pthread_t tid[7];
 static bool tid_started[7];
@@ -589,6 +591,134 @@ static bool callsign_encodable(const char *call, size_t max_len)
     return true;
 }
 
+/* ---- CRYPTO: encryption keys from the host program (#732) ----------------
+ *
+ * Read-only lines (CRYPTO PUBKEY, CRYPTO PEER LIST) show public keys only and
+ * are answered to any client.  The lines that change which stations are
+ * trusted (CRYPTO PEER ADD|DEL) are a security decision on a port with no
+ * password: they are taken only from this machine -- a client on loopback, or
+ * the host program in this process (tnc_host_command). */
+
+/* The control client connected over loopback.  Set at its accept, cleared
+ * when it leaves. */
+static atomic_bool ctl_client_local = false;
+/* Defined with the host program's slot, below. */
+static atomic_bool host_holds_tnc;
+
+static bool fd_is_loopback(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0)
+        return false;
+    if (ss.ss_family == AF_INET)
+    {
+        const uint8_t *a = (const uint8_t *)&((struct sockaddr_in *)&ss)->sin_addr;
+        return a[0] == 127;
+    }
+    if (ss.ss_family == AF_INET6)
+    {
+        /* ::1, or ::ffff:127.x.y.z */
+        static const uint8_t lo[16] = { [15] = 1 };
+        static const uint8_t v4map[12] = { [10] = 0xff, [11] = 0xff };
+        const uint8_t *a = (const uint8_t *)&((struct sockaddr_in6 *)&ss)->sin6_addr;
+        return memcmp(a, lo, 16) == 0 ||
+               (memcmp(a, v4map, 12) == 0 && a[12] == 127);
+    }
+    return false;
+}
+
+static bool control_client_is_local(void)
+{
+    return atomic_load(&host_holds_tnc) || atomic_load(&ctl_client_local);
+}
+
+static int send_peer_line(const char *callsign, const char *fingerprint, void *ctx)
+{
+    char line[64];
+    int n;
+
+    (void)ctx;
+    n = snprintf(line, sizeof(line), "CRYPTO PEER %s %s\r", callsign, fingerprint);
+    if (n > 0 && (size_t)n < sizeof(line))
+        tcp_write(CTL_TCP_PORT, (uint8_t *)line, (size_t)n);
+    return 0;
+}
+
+/* The width of a %s that reads WORD[] whole: one byte short of its size. */
+#define CRYPTO_STR(x) #x
+#define CRYPTO_WIDTH(n) CRYPTO_STR(n)
+/* A literal, as a scanf width must be; it has to follow the key's length. */
+#define CRYPTO_HEX_WORD 65
+_Static_assert(CRYPTO_HEX_WORD == ARQ_CRYPTO_KEY_HEXLEN + 1,
+               "CRYPTO_HEX_WORD reads one hex digit more than a key has");
+
+/* CRYPTO PUBKEY | CRYPTO PEER LIST | CRYPTO PEER ADD <CALL> <hex> |
+ * CRYPTO PEER DEL <CALL>.  True when answered OK (or with its reply line).
+ * What a key looks like is arq_crypto's business: this only routes. */
+static bool crypto_command(const char *args, const char *received)
+{
+    /* One byte more than arq_crypto takes for each word, so a longer one is
+     * read long enough to be refused there, never cut down to fit. */
+    char sub[8] = "", op[8] = "", extra[2] = "";
+    char call[ARQ_CRYPTO_CALL_BUF + 1] = "";
+    char hex[CRYPTO_HEX_WORD + 1] = "";
+    int n = sscanf(args, " %7s %7s %" CRYPTO_WIDTH(ARQ_CRYPTO_CALL_BUF) "s %"
+                   CRYPTO_WIDTH(CRYPTO_HEX_WORD) "s %1s", sub, op, call, hex, extra);
+
+    /* Without libsodium there is no encryption to set up: every line is
+     * WRONG, as before these commands existed. */
+    if (!arq_crypto_available())
+        return false;
+
+    if (n == 1 && !strcmp(sub, "PUBKEY"))
+    {
+        char key[ARQ_CRYPTO_KEY_HEXLEN + 1];
+        char line[sizeof("CRYPTO PUBKEY \r") + ARQ_CRYPTO_KEY_HEXLEN];
+
+        if (arq_crypto_station_pubkey_hex(key) != 0)
+        {
+            tcp_write(CTL_TCP_PORT, (uint8_t *)"CRYPTO NOKEY\r", 13);
+            return true;
+        }
+        int len = snprintf(line, sizeof(line), "CRYPTO PUBKEY %s\r", key);
+        tcp_write(CTL_TCP_PORT, (uint8_t *)line, (size_t)len);
+        return true;
+    }
+
+    if (strcmp(sub, "PEER") != 0)
+        return false;
+
+    if (n == 2 && !strcmp(op, "LIST"))
+    {
+        if (arq_crypto_peer_list(send_peer_line, NULL) < 0)
+            return false;
+        tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
+        return true;
+    }
+
+    bool add = (n == 4 && !strcmp(op, "ADD"));
+    bool del = (n == 3 && !strcmp(op, "DEL"));
+    if (!add && !del)
+        return false;
+
+    if (!control_client_is_local())
+    {
+        HLOGW("tcp-ctl", "%s: refused, trusted keys change only from this machine", received);
+        return false;
+    }
+
+    int rc = add ? arq_crypto_peer_add_hex(call, hex) : arq_crypto_peer_del(call);
+    if (rc == -2)
+        HLOGW("tcp-ctl", "%s: refused, %s already has a key file (CRYPTO PEER DEL it first)",
+              received, call);
+    if (rc != 0)
+        return false;
+    tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
+    return true;
+}
+
 static void execute_control_command(char *buffer)
 {
     arq_cmd_msg_t cmd;
@@ -686,6 +816,10 @@ static void execute_control_command(char *buffer)
          * host addressing a callsign we will never answer. */
         for (int i = 0; i < accepted_count; i++)
             tnc_send_registered(accepted_secondaries[i]);
+        /* then VARA's station status, as VARA does; with [crypto] off none,
+         * so a host sees exactly what it saw before encryption existed */
+        if (arq_crypto_mode() != ARQ_CRYPTO_OFF)
+            tnc_send_crypto_status();
         return;
     }
 
@@ -814,6 +948,50 @@ static void execute_control_command(char *buffer)
         if (arq_submit_tcp_cmd(&cmd) == 0)
             tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
         else
+            reply_wrong(received);
+        return;
+    }
+
+    /* ENCRYPT OFF: for clients that already encrypt end to end (NNCP), skip
+     * the session handshake and the per-record overhead.  Applies to calls
+     * made and answered while this client stays connected.  Refused in
+     * required mode, where a clear session is never allowed.  After OK comes
+     * VARA's station status for what is now in effect: ENCRYPTION READY, or
+     * ENCRYPTION DISABLED -- also on a station with [crypto] off, where ON
+     * changes nothing.  With [crypto] on the same line follows REGISTERED
+     * unasked, as VARA sends it (tnc_send_crypto_status); ENCRYPT itself is
+     * Mercury's own. */
+    const char *enc = command_args(buffer, "ENCRYPT");
+    if (enc && *enc)
+    {
+        int rc = -1;
+        char arg[16] = "", extra[2] = "";
+
+        if (sscanf(enc, " %15s %1s", arg, extra) == 1)
+        {
+            if (!strcmp(arg, "OFF"))
+                rc = arq_crypto_set_client_off(true);
+            else if (!strcmp(arg, "ON"))
+                rc = arq_crypto_set_client_off(false);
+        }
+        if (rc == 0)
+        {
+            tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
+            /* Through the line queue, as the status after REGISTERED goes: the
+             * two stay in order, so the last one a host reads is what is in
+             * effect.  Written straight out, it could pass a REGISTERED's
+             * status still queued, and READY came after DISABLED. */
+            tnc_send_crypto_status();
+        }
+        else
+            tcp_write(CTL_TCP_PORT, (uint8_t *)"WRONG\r", 6);
+        return;
+    }
+
+    const char *crypto = command_args(buffer, "CRYPTO");
+    if (crypto)
+    {
+        if (!crypto_command(crypto, received))
             reply_wrong(received);
         return;
     }
@@ -1245,8 +1423,8 @@ static void execute_control_command(char *buffer)
             reply_wrong(received);
             return;
         }
-        /* VARA compatibility: respond with modem identification, in two
-         * lines, for two hosts that want different ones.
+        /* Modem identification, in two lines, for hosts that want different
+         * ones.
          *
          * VarAC needs "VARA version 4.9.0 registered", exactly: it goes
          * first and unchanged.
@@ -1256,18 +1434,21 @@ static void execute_control_command(char *buffer)
          * with "VERSION" or equal to "WRONG"; any other line it ignores.  The
          * VarAC line alone matched neither: Pat's start-up hung with the
          * connection open, and its next attempt was refused as a second host
-         * (#627, #591).  While CWID ON was answered WRONG, that WRONG usually
-         * ended the wait, though not when Pat read it before the wait began
-         * (#627); once CWID was accepted, nothing ended it.  The second line
-         * ends it.
+         * (#627, #591).  The second line ends that wait.
          *
-         * It has VARA's own form, "VERSION VARA HF v<n>" (VarAC logs real
-         * VARA's as "VARA version: VARA HF v4.8.0"): VarAC parses a VERSION
-         * line too, and a shorter "VERSION 4.9.0" made it log "Failed to read
-         * VARA version: Index was outside the bounds of the array" (VarAC
-         * 13.2.7 under Wine). */
+         * The second line names Mercury, not VARA (#721): RFMail tells modems
+         * apart only by this line, since they all speak VARA's protocol, and
+         * read "VERSION VARA HF" as VARA, not Mercury.
+         *
+         * VarAC parses this line too: it takes the fourth word as VARA's
+         * version and refuses anything below 4.8.8 ("VarAC requires VARA
+         * 4.8.8 or higher"), so that word stays "v4.9.0"; a shorter
+         * "VERSION 4.9.0" made it log "Failed to read VARA version: Index was
+         * outside the bounds of the array".  It ignores what follows, which
+         * carries Mercury's own version (VarAC 13.2.7 under Wine). */
         static const char reply[] = "VARA version 4.9.0 registered\r"
-                                    "VERSION VARA HF v4.9.0\r";
+                                    "VERSION MERCURY HF v4.9.0 (Mercury v"
+                                    MERCURY_VERSION ")\r";
         tcp_write(CTL_TCP_PORT, (uint8_t *)reply, sizeof(reply) - 1);
         return;
     }
@@ -1359,6 +1540,13 @@ static void execute_control_command(char *buffer)
     reply_wrong(received);
 }
 
+/* A command ends at CR, as the protocol says, or at LF: a host that ends its
+ * lines with CR LF (or LF alone) is read too.  The empty line between a CR
+ * and its LF is no command and gets no reply.
+ *
+ * On air (KG9NI, 2026-12-06 21:21-21:33Z) a host sending CR LF had only its
+ * first command run: the LF was kept as the next command's first byte, and
+ * "\nLISTEN ON" was WRONG -- 23 commands refused, a CONNECT among them. */
 static void process_control_bytes(char *line_buf, int *line_len, const uint8_t *data, ssize_t len)
 {
     ssize_t i;
@@ -1368,10 +1556,13 @@ static void process_control_bytes(char *line_buf, int *line_len, const uint8_t *
 
     for (i = 0; i < len; i++)
     {
-        if (data[i] == '\r')
+        if (data[i] == '\r' || data[i] == '\n')
         {
-            line_buf[*line_len] = 0;
-            execute_control_command(line_buf);
+            if (*line_len > 0)
+            {
+                line_buf[*line_len] = 0;
+                execute_control_command(line_buf);
+            }
             *line_len = 0;
             continue;
         }
@@ -1581,6 +1772,28 @@ static bool is_http_request(const uint8_t *data, ssize_t len)
     return false;
 }
 
+/* What a web page's connection starts with, however long its request line:
+ * the methods a browser sends without asking first (GET, HEAD, POST), the
+ * OPTIONS of its preflight, or a TLS handshake record (an https:// URL).
+ *
+ * is_http_request() needs " HTTP/" in the first read, and a page picks its
+ * URL: past one read of TCP_BLOCK_SIZE the request line no longer shows it,
+ * and the request's body, which the page also picks, ran as TNC commands.
+ * On the broadcast port a request's body was read as KISS frames and
+ * transmitted, as were the 0xC0 bytes of a TLS client hello.
+ *
+ * No TNC command and no KISS stream starts with any of these. */
+static bool is_web_client_opening(const uint8_t *data, ssize_t len)
+{
+    static const char *const opening[] = { "GET ", "HEAD ", "POST ", "OPTIONS ", "\x16\x03" };
+    for (size_t i = 0; i < sizeof(opening) / sizeof(opening[0]); i++) {
+        size_t n = strlen(opening[i]);
+        if (len >= (ssize_t)n && memcmp(data, opening[i], n) == 0)
+            return true;
+    }
+    return false;
+}
+
 static void refuse_web_client(int *ctl_client_fd)
 {
     static const char reply[] =
@@ -1632,6 +1845,10 @@ static void close_ctl_client(int *ctl_client_fd, int *data_client_fd, bool notif
         return;
 
     close_ctl_socket(ctl_client_fd);
+    /* ENCRYPT OFF is the leaving client's: the next one, or the host program,
+     * starts with encryption as the station's [crypto] says (#410 review). */
+    (void)arq_crypto_set_client_off(false);
+    atomic_store(&ctl_client_local, false);
     /* The monitor runs nine extra decoders; a host that crashed or exited
      * must not leave them spinning until the modem restarts.  Clear it on the
      * same disconnect that tears down the rest of the host's state. */
@@ -1666,6 +1883,7 @@ static bool host_release_tnc(void)
 {
     if (!atomic_exchange(&host_holds_tnc, false))
         return false;
+    (void)arq_crypto_set_client_off(false);   /* as close_ctl_client */
     modem_set_monitor_enabled(false);
     arq_cmd_msg_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -1902,6 +2120,11 @@ void *arq_reactor_thread(void *port)
                     pthread_mutex_lock(&host_tnc_lock);
                     if (host_release_tnc())
                         HLOGI("tcp-ctl", "Control client connected: it takes the TNC from the host program");
+                    /* Here, before any line of this client's is read: a reset
+                     * queued to the command thread could run after its
+                     * ENCRYPT OFF, and undo it (#410 review). */
+                    (void)arq_crypto_set_client_off(false);
+                    atomic_store(&ctl_client_local, fd_is_loopback(fd));
                     ctl_client = fd;
                     cli_ctl_sockfd = fd;
                     net_set_status(CTL_TCP_PORT, NET_CONNECTED);
@@ -2021,7 +2244,7 @@ void *arq_reactor_thread(void *port)
                     HLOGD("tcp-ctl", "recv %zd bytes from control client", n);
                     bool first = ctl_first_read;
                     ctl_first_read = false;
-                    if (first && is_http_request(rx_buf, n))
+                    if (first && (is_web_client_opening(rx_buf, n) || is_http_request(rx_buf, n)))
                         refuse_web_client(&ctl_client);
                     else
                     {
@@ -2517,7 +2740,7 @@ void *send_thread(void *client_socket_ptr)
     }
 
     /* Size for the widest frame, not the listen mode's: each record says its
-     * own size, and MAX_PAYLOAD is 1184 bytes, so this costs nothing. */
+     * own size, and MAX_PAYLOAD is 1192 bytes, so this costs nothing. */
     frame_buffer = (uint8_t *)malloc(MAX_PAYLOAD);
     kiss_buffer = (uint8_t *)malloc((MAX_PAYLOAD * 2) + 3);
 
@@ -2599,11 +2822,25 @@ void *recv_thread(void *client_socket_ptr)
 
     HLOGI("tcp-bcast", "Receive thread started (expected frame_size=%zu)", frame_size);
 
+    bool first_read = true;
+
     while (!mercury_stop && !bcast_client_done)
     {
         ssize_t received = recv(client_socket, (char *)buffer, DATA_TX_BUFFER_SIZE, 0);
         if (received > 0)
         {
+            /* Nothing a web page sends is transmitted.  Checked on what is
+             * read first, so it holds too for a client that waited in the
+             * backlog and has since gone. */
+            if (first_read && is_web_client_opening(buffer, received))
+            {
+                HLOGW("tcp-bcast", "broadcast connection is a web browser: closed. "
+                      "This port is for KISS host programs");
+                /* The server thread watches the socket, not this thread. */
+                SOCK_SHUTDOWN(client_socket);
+                break;
+            }
+            first_read = false;
             HLOGD("tcp-bcast", "recv %zd bytes from broadcast client", received);
             for (ssize_t i = 0; i < received; i++)
             {
@@ -2931,6 +3168,32 @@ void tnc_send_buffer(uint32_t bytes)
     }
 }
 
+/* Sent right after every CONNECTED, as VARA does, on a station with [crypto]
+ * on (never with it off: the host gets what it got before encryption existed,
+ * arq.c).  VARA's line has no room for the peer's key fingerprint; Mercury
+ * logs it instead. */
+void tnc_send_encryption(bool encrypted)
+{
+    const char *line = encrypted ? "ENCRYPTED LINK\r" : "UNENCRYPTED LINK\r";
+
+    if (tnc_queue_line_critical(line) < 0)
+        HLOGW("tcp-ctl", "Error queuing encryption status");
+}
+
+/* VARA's station status, after the REGISTERED lines with [crypto] optional or
+ * required (the callers skip it with [crypto] off, so the host sees what it
+ * saw before encryption existed): whether this station can encrypt the
+ * sessions its client makes and answers now.  READY (no ENCRYPT OFF from this
+ * client), else DISABLED.  The same line answers ENCRYPT ON|OFF (Mercury's
+ * own command), DISABLED also with [crypto] off, where ON changes nothing. */
+void tnc_send_crypto_status(void)
+{
+    bool on = arq_crypto_mode() != ARQ_CRYPTO_OFF && !arq_crypto_client_off();
+
+    if (tnc_queue_line_critical(on ? "ENCRYPTION READY\r" : "ENCRYPTION DISABLED\r") < 0)
+        HLOGW("tcp-ctl", "Error queuing encryption station status");
+}
+
 void tnc_send_cleantxbuffer(bool dropped_any)
 {
     if (tnc_queue_line_critical(dropped_any ? "CLEANTXBUFFER OK\r"
@@ -2948,6 +3211,8 @@ static const arq_tnc_callbacks_t g_arq_tnc_cbs = {
     .send_disconnected  = tnc_send_disconnected,
     .send_buffer        = tnc_send_buffer,
     .send_registered    = tnc_send_registered,
+    .send_encryption    = tnc_send_encryption,
+    .send_crypto_status = tnc_send_crypto_status,
     .send_bitrate       = tnc_send_bitrate_progress,
     .send_cleantxbuffer = tnc_send_cleantxbuffer,
 };
@@ -3000,7 +3265,10 @@ void tnc_send_bitrate_progress(uint32_t speed_level, uint32_t bps)
 void tnc_send_monitor(const char *mode_name, const char *kind,
                       const char *detail, float snr_db)
 {
-    char buffer[128];
+    /* The longest is a gateway beacon's: a 9-character call, a 10-digit
+     * frequency, six services and SNR=-12.3 make 126 bytes.  A cut line
+     * would lose its \r and run into the next one. */
+    char buffer[160];
 
     if (!mode_name) mode_name = "UNKNOWN";
     if (!kind)      kind = "FRAME";
