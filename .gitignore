@@ -133,3 +133,4 @@ solo_plugin/build-w64/
 
 # TLC state and output (make tla)
 specs/.tlc/
+*.syso

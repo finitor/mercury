@@ -699,6 +699,7 @@ Rendered HTML: https://rhizomatica.github.io/mercury/
 - Text log lines start with the date and time, `2026-11-02 23:15:57.123`, in local time; `[main] log_utc = true` writes them in UTC with a `Z` (`2026-11-02 23:15:57.123Z`), to line them up with BPQ32's or another station's log.
 - Right after the logger starts, a line names the build: `Mercury 1.9.23 (git 1234abcd)`.
 - The log file is capped at `[main] log_max_mb` (default 20 MB; 0: no cap).  Past it the file moves to `<file>.1`, replacing the one before, and a new file starts, so at most twice the cap is on disk.  Each file has a line naming the other.
+- `[main] log_daily = true` (default: false) keeps a log file per UTC day.  The first line after 0000Z moves the file to the name of the day it holds (`mercury_engine.log` to `mercury_engine-2026-12-13.log`) and starts a new one, whose first line names the build; a file left from an earlier day moves when Mercury starts.  Timestamps are then in UTC, whatever `log_utc` says.  A day past `log_max_mb` goes on in `mercury_engine-2026-12-13.2.log` and so on, so the cap is then per file, not on the total.  The newest `[main] log_keep_days` days (default 30; 0: all) are kept and older ones deleted.
 - TX state transitions are logged with timestamps at INFO level as:
   - `TX enabled (PTT ON)`
   - `TX disabled (PTT OFF)`
@@ -797,6 +798,28 @@ This project is sponsored by ARDC.
 Mercury was first written in C++. That original implementation is kept, for
 history, in the [mercuryv1](https://github.com/Rhizomatica/mercury/tree/mercuryv1)
 branch.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/),
+certificate by [SignPath Foundation](https://signpath.org/).
+
+The Windows programs (`mercury.exe`, `mercury-ui.exe`) and the Windows
+installer attached to each [release](https://github.com/Rhizomatica/mercury/releases)
+are signed this way. Only files that this repository's GitHub Actions
+release workflow builds from its own source are signed, and a maintainer
+approves each signing request. The hamlib and libusb libraries in the zip
+and the installer are upstream builds and are not signed by us.
+
+- Committers and reviewers: [Rhizomatica members](https://github.com/orgs/Rhizomatica/people)
+  with write access to this repository. Every pull request from anyone else
+  is reviewed by one of them before it is merged.
+- Approvers: Rafael Diniz ([@rafael2k](https://github.com/rafael2k)) and
+  Pedro Messetti ([@pedromessetti](https://github.com/pedromessetti)).
+
+Privacy: this program will not transfer any information to other networked
+systems unless specifically requested by the user or the person installing
+or operating it. See the [privacy policy](docs/PRIVACY.md).
 
 ## LICENSE
 
