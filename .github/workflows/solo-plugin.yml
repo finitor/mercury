@@ -70,6 +70,8 @@ jobs:
   windows-test:
     name: Test on Windows
     needs: build
+    # Even if another platform's build failed or never got a machine. A release still needs them all.
+    if: always()
     runs-on: windows-2022
     timeout-minutes: 10
     defaults:
