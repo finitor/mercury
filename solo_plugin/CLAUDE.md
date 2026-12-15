@@ -4,7 +4,8 @@ This fork of Rhizomatica/mercury exists only to build Mercury as a plugin for So
 `docs/` describe standalone Mercury; they apply here only where the plugin runs the same code.
 
 - Keep every change in `solo_plugin/` and `.github/`. The fork's front page is `.github/README.md`, which GitHub shows in
-  place of upstream's README. The rest of `.github/` (workflows, `FUNDING.yml`) is upstream's: don't edit it.
+  place of upstream's README, and its workflow is `.github/workflows/solo-plugin.yml`. The rest of `.github/` is
+  upstream's: don't edit it.
 - The fork already changes five upstream files: see README.md, "Changes to upstream's files". Don't add to them, and
   don't move or undo them without asking the maintainer. A fix the plugin needs in upstream code belongs in a PR to
   Rhizomatica/mercury. If one must be carried here meanwhile, keep it small and add it to that list.
@@ -16,6 +17,9 @@ This fork of Rhizomatica/mercury exists only to build Mercury as a plugin for So
   `mercury_shutdown()` doesn't stop the session threads, so the plugin also calls `arq_shutdown()`.
 - `make -C solo_plugin` installs into the user's Solo plugin folder. Use `bundle` or `check` to build without
   installing, and `clean` first after a merge, since changed headers aren't noticed.
+- `solo_abi/solo/*.h` are copies of Solo's ABI headers (`core/solo/` in finitor/solo). Refresh them when Solo's ABI
+  changes, and say in CHANGELOG.md which Solo the plugin needs.
 - `make check` sends no audio. For anything that touches sessions or the air, also do the session tests in README.md,
   "Test", and write in CHANGELOG.md only what was actually tested.
+- Releases: see README.md, "Release". Tags are `solo-plugin-v<version>`.
 - Write docs for someone who has only this repository: no paths, hostnames or notes about one person's machine.

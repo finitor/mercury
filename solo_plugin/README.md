@@ -1,9 +1,8 @@
 # Mercury for Solo
 
 A plugin that puts [Mercury](https://github.com/Rhizomatica/mercury) into [Solo](https://github.com/finitor/solo), the
-HF modem runtime. It implements Solo's plugin ABI v1 (`core/solo/protocol_plugin.h` and `core/solo/phy_plugin.h` in
-Solo). Solo loads it at run time like its AX.25 and ARDOP plugins. To install and use it, see the
-[front page](../.github/README.md).
+HF modem runtime. It implements Solo's plugin ABI v1 (`solo_abi/solo/protocol_plugin.h` and `phy_plugin.h`).
+Solo loads it at run time like its AX.25 and ARDOP plugins. To install and use it, see the [front page](../.github/README.md).
 
 ## What is in it
 
@@ -26,7 +25,8 @@ plugins do.
 | Bandwidth limit on a call we place | `BW500` for a limit under 2300 Hz, else the `bandwidth_hz` option |
 | Monitor and burst table | An entry when a session starts. The plugin reports no single frames |
 
-Solo shows the plugin as MercuryV2, with Mercury's version number. Its ID is `mercury`, which Solo's settings and
+Solo shows the plugin as MercuryV2, with Mercury's version number. The plugin's own version, `PLUGIN_VERSION` in
+`Makefile`, names its releases. Its ID is `mercury`, which Solo's settings and
 `--protocol` use, so don't change it.
 
 The engine runs inside Solo with its TCP ports, sound card, PTT and user interface switched off: Solo does those jobs.
@@ -34,8 +34,8 @@ It keeps its state in globals, so a process can hold only one; a second is refus
 
 ## Build
 
-It needs a C compiler, GNU make and a Solo checkout (0.5.0 or later) for the two ABI headers. The Makefile looks for
-Solo beside this repository; `SOLO_DIR` says where else it is, as an absolute path or one relative to `solo_plugin/`.
+It needs a C compiler and GNU make. Solo's two ABI headers are in `solo_abi/`, copied from Solo 0.5.0. To build against
+another Solo, give its checkout as `SOLO_DIR`, an absolute path or one relative to `solo_plugin/`.
 
     make -C solo_plugin                               # build, and install for this user
     make -C solo_plugin bundle                        # build only
@@ -75,6 +75,17 @@ Neither sends any audio. Before relying on a change, also run:
 
 What has been tested is in [`CHANGELOG.md`](CHANGELOG.md).
 
+## Bundle
+
+    make -C solo_plugin bundle
+    solo_plugin/make-bundle.sh macos-arm64
+
+writes `mercury-solo-plugin-<version>-<platform>.zip` and its `.sha256` in `solo_plugin/build/dist`. The zip holds the
+`mercury/` folder Solo expects: the libraries (stripped, and on macOS signed ad hoc), `mercury_mdl.json`, `README.txt`,
+`NOTICE.txt` and the licences. The platform names are `linux-x86_64`, `macos-arm64`, `macos-x86_64` and
+`windows-x86_64`; the last packs `build-w64`. `NOTICE.txt` names the commit the plugin was built from, which is how
+people get its source as the GPL requires, so pack only what is committed and pushed.
+
 ## Follow upstream
 
 The plugin is pinned to the upstream commit named in [`CHANGELOG.md`](CHANGELOG.md) and on the front page. To move it:
@@ -107,9 +118,19 @@ Rhizomatica/mercury as the remote `upstream`:
 
 ## Release
 
-There are no releases yet, and nothing packs or publishes them. Until there is, a build is the `mercury` folder that
-`make -C solo_plugin bundle` writes. If you give it to someone, add `LICENSE`, `LICENSE-freedv` and
-`common/iniparser/LICENSE`, and say which commit of this fork it was built from, so that they can get the source.
+1. Raise `PLUGIN_VERSION` in `Makefile`, and head the changes in `CHANGELOG.md` with it, saying which Mercury versions
+   it talks to. Check the same table on the front page.
+2. Tag the commit `solo-plugin-v<version>` and push the tag. The `Solo plugin` workflow
+   (`.github/workflows/solo-plugin.yml`) checks the tag against the version, builds and tests each platform, and makes
+   a draft release with the four zips and `SHA256SUMS-<version>`.
+3. Check the draft and publish it.
+
+Tags carry the `solo-plugin-v` prefix so they never collide with upstream's `v1.9.28` style. The workflow also runs on
+pull requests into `feat/solo-plugin`, and by hand from the Actions page, and keeps the zips with the run. It tests the
+Windows DLL on Windows, and the others where they are built.
+
+Upstream's `Signer image` workflow runs on any tag and tries to upload to Rhizomatica's registry, which this fork can't
+do. Turn it off once for the fork, on the Actions page.
 
 ## Licence
 

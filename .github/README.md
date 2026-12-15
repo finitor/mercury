@@ -47,17 +47,16 @@ mean standalone Mercury, not this plugin: here Solo has the radio, the sound car
 
 ## Install
 
-There is no ready-made download yet, so [build it](#build-it-yourself). On the computer that runs Solo, the build also
-installs it. To install a copy built on another computer of the same kind:
-
-1. Get the `mercury` folder from that build: `solo_plugin/build/mercury`, or `solo_plugin/build-w64/mercury` for
-   Windows.
-2. **macOS only:** if the folder was downloaded, it is quarantined, and macOS won't let Solo load it until you clear
-   that:
+1. Download the zip for your computer from [Releases](https://github.com/finitor/mercury/releases): `macos-arm64`
+   (Apple Silicon), `macos-x86_64` (Intel Mac), `linux-x86_64` or `windows-x86_64`. Check it against the release's
+   `SHA256SUMS`. The Mac zips are for macOS 15 or later. If there is no release yet,
+   [build it](#build-it-yourself) instead.
+2. Unzip it. You get a folder called `mercury`.
+3. **macOS only:** a downloaded plugin is quarantined, and macOS won't let Solo load it until you clear that:
 
        xattr -dr com.apple.quarantine mercury
 
-3. Move the `mercury` folder into Solo's plugin folder (make the folder if it isn't there). On Windows, stop Solo
+4. Move the `mercury` folder into Solo's plugin folder (make the folder if it isn't there). On Windows, stop Solo
    first.
 
    | System | Plugin folder |
@@ -66,7 +65,7 @@ installs it. To install a copy built on another computer of the same kind:
    | Linux | `~/.local/share/solo/plugins/` (or `$XDG_DATA_HOME/solo/plugins/`) |
    | Windows | `%LOCALAPPDATA%\solo\plugins\` |
 
-4. Restart Solo. MercuryV2 shows under **Settings → Plugins** and as a waveform in the **Chat** tab.
+5. Restart Solo. MercuryV2 shows under **Settings → Plugins** and as a waveform in the **Chat** tab.
 
 It needs Solo 0.5.0 or later (plugin ABI v1).
 
@@ -93,8 +92,7 @@ It has one setting, in Solo's plugin options: `bandwidth_hz`, which is `500`, `2
 
 ## Build it yourself
 
-You need a C compiler, GNU make and the source of [Solo](https://github.com/finitor/solo), for its plugin headers. With
-the two checked out side by side, as `mercury` and `solo`:
+You need a C compiler and GNU make:
 
     make -C solo_plugin
 
@@ -102,14 +100,14 @@ That builds the plugin and copies it into your Solo plugin folder. To build and 
 
     make -C solo_plugin check
 
-Windows, other folder layouts and what the tests cover are in [`solo_plugin/README.md`](../solo_plugin/README.md).
+Windows, packing a zip and what the tests cover are in [`solo_plugin/README.md`](../solo_plugin/README.md).
 
 ## This fork and upstream
 
-What this fork adds lives in `solo_plugin/` and `.github/README.md`. It also makes small changes to five of upstream's
-files, so that Mercury can run inside another program without opening its TCP ports; they are
-[listed here](../solo_plugin/README.md#changes-to-upstreams-files). Everything else is upstream's, and the fork follows
-[Rhizomatica/mercury](https://github.com/Rhizomatica/mercury) by merging its `mercuryv2` branch.
+What this fork adds lives in `solo_plugin/`, `.github/README.md` and `.github/workflows/solo-plugin.yml`. It also makes
+small changes to five of upstream's files, so that Mercury can run inside another program without opening its TCP ports;
+they are [listed here](../solo_plugin/README.md#changes-to-upstreams-files). Everything else is upstream's, and the fork
+follows [Rhizomatica/mercury](https://github.com/Rhizomatica/mercury) by merging its `mercuryv2` branch.
 
 Report problems with the plugin, or with Mercury in Solo, here. Problems with Mercury itself belong upstream.
 

@@ -1,0 +1,124 @@
+# The Mercury plugin for Solo (solo_plugin/): builds it for each platform, runs
+# its tests, and packs the zips Solo users install. A tag
+# solo-plugin-v<version> also makes a draft release with the zips attached, to
+# be checked and published by hand.
+name: Solo plugin
+
+on:
+  push:
+    tags: ['solo-plugin-v*']
+  pull_request:
+    branches: ['feat/solo-plugin']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04's glibc, so the plugin loads on older distributions too.
+          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          - { platform: macos-arm64, runner: macos-15 }
+          - { platform: macos-x86_64, runner: macos-15-intel }
+          # Cross-compiled with MinGW-w64; the windows-test job runs it.
+          - { platform: windows-x86_64, runner: ubuntu-24.04, cross: true }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag matches the plugin's version
+        if: startsWith(github.ref, 'refs/tags/solo-plugin-v')
+        run: |
+          want="${GITHUB_REF_NAME#solo-plugin-v}"
+          have=$(make -s --no-print-directory -C solo_plugin print-version)
+          [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME, but solo_plugin/Makefile says $have"; exit 1; }
+
+      - name: Build and test
+        if: ${{ !matrix.cross }}
+        run: make -C solo_plugin -j4 check
+
+      - name: MinGW-w64
+        if: matrix.cross
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64-posix mingw-w64-x86-64-dev
+
+      - name: Cross-build
+        if: matrix.cross
+        run: make -C solo_plugin -j4 tests OS=Windows_NT CC=x86_64-w64-mingw32-gcc-posix
+
+      - name: Bundle
+        run: solo_plugin/make-bundle.sh ${{ matrix.platform }} dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mercury-solo-plugin-${{ matrix.platform }}
+          path: dist/*
+
+      - name: Keep the Windows test programs
+        if: matrix.cross
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests
+          path: solo_plugin/build-w64/test_*.exe
+          retention-days: 1
+
+  windows-test:
+    name: Test on Windows
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tests
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: mercury-solo-plugin-windows-x86_64
+
+      - name: Test the DLL from the zip
+        run: |
+          7z x mercury-solo-plugin-*-windows-x86_64.zip > /dev/null
+          ./test_events.exe
+          ./test_unload.exe mercury/mercury_protocol.dll
+
+  release:
+    needs: [build, windows-test]
+    if: startsWith(github.ref, 'refs/tags/solo-plugin-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: mercury-solo-plugin-*
+          merge-multiple: true
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#solo-plugin-v}"
+          cat dist/*.sha256 > "dist/SHA256SUMS-$version"
+          {
+            echo "Mercury plugin for Solo $version."
+            echo
+            echo "Unzip the one for your platform into Solo's plugin folder and restart Solo:"
+            echo "see the repository's front page. On macOS, clear the download quarantine first."
+            echo
+            echo "SHA-256:"
+            echo '```'
+            cat "dist/SHA256SUMS-$version"
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.zip "dist/SHA256SUMS-$version" \
+            --repo "$GITHUB_REPOSITORY" --draft --title "Mercury plugin for Solo $version" --notes-file notes.md
