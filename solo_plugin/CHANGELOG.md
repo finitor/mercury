@@ -2,7 +2,7 @@
 
 These are the plugin's own versions. Solo shows the version of the Mercury it was built from instead.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-14)
 
 Built from upstream `mercuryv2` at `2e808f03`, 111 commits after Mercury 1.9.28. Its sessions work with 1.9.28, and
 with nothing older. Before this it was built from `910a1c4e`, just before 1.9.26, and connected to 1.9.25 and 1.9.26.
