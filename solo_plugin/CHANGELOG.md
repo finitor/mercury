@@ -16,12 +16,16 @@ with nothing older. Before this it was built from `910a1c4e`, just before 1.9.26
 - Fixed: a station that called was told it had connected to itself.
 - Fixed: Solo crashed when it unloaded the plugin, because Mercury's session threads were still running.
 
-Tested on macOS (Apple Silicon) at this commit, over simulated audio without noise:
+Tested:
 
-- `make check`, and `solo-plugin-check` with 20 of 20 frames in each of its three modes.
+- `make check` on Linux (x86-64), macOS (Apple Silicon and Intel) and Windows Server 2022. It loads, starts, stops and
+  unloads the plugin, but sends no audio.
+
+And on macOS (Apple Silicon) only, over simulated audio without noise:
+
+- `solo-plugin-check`, with 20 of 20 frames in each of its three modes.
 - A session between two Solo hosts, with data both ways.
 - Sessions with an unmodified standalone Mercury 1.9.28, each calling the other, with data both ways.
 - The same with the plugin from the packed zip, with Solo calling.
 
-The Windows build compiles at this commit but hasn't been run there since the move from `910a1c4e`. Not tested: Linux,
-and anything on the air.
+Not tested: sessions on Linux, Windows or an Intel Mac, and anything on the air.
