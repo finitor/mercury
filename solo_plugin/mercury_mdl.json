@@ -13,7 +13,7 @@
   "modes": [
     {
       "id": "0x6010",
-      "name": "mercury-datac16",
+      "name": "MercuryV2-datac16",
       "family": "mercury",
       "band": "hf500",
       "modulation": "ofdm-qpsk",
@@ -26,7 +26,7 @@
     },
     {
       "id": "0x6020",
-      "name": "mercury-datac3",
+      "name": "MercuryV2-datac3",
       "family": "mercury",
       "band": "hf500",
       "modulation": "ofdm-qpsk",
@@ -39,7 +39,7 @@
     },
     {
       "id": "0x6030",
-      "name": "mercury-datac1",
+      "name": "MercuryV2-datac1",
       "family": "mercury",
       "band": "hf2300",
       "modulation": "ofdm-qpsk",

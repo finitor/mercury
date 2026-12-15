@@ -1,3 +1,125 @@
+mercury (1.9.28-1) unstable; urgency=medium
+
+  * Release 1.9.28.
+  * specs, Makefile: make tla and make tla-quick run TLC and check every result.
+  * README: the Sailfish build at 1.9.27.
+  * ci: install libgpiod-dev, so the GPIO PTT backend compiles for real.
+  * Add Raspberry Pi GPIO PTT backend and Web UI support.
+  * debian: the package descriptions name the current ladder.
+  * docs: EFFICIENCY-FINDINGS gets the 1.9.27 rerun of the throughput grid.
+  * tests: the watchdog's DISCONNECT waits out the answer to the keydown it cut.
+  * docs: README says where mercury.ini lives on Windows.
+  * freedv: QAM16C2/W and DATAC17/W estimate the channel per data cell (receive only).
+  * freedv: the LDPC decoder stops when its decisions are a codeword.
+  * gui: add GitHub Sponsors option to the Help menu.
+  * gui: set the TNC TCP ports from Settings > TCP Ports (#722).
+  * tcp: VERSION's second line names Mercury, not VARA (#721).
+  * tnc: CRYPTO PUBKEY and PEER LIST/ADD/DEL for host programs (#732).
+  * ui: say which mercury.ini the engine read.
+  * modem: opt-in gateway beacon (discussion #553).
+  * arq: answer_bw500 = false leaves 500 Hz callers unanswered.
+  * carousel: a receiver deaf to the sender's control listens at the floor after its last ack, and the sender follows.
+  * config: the startup dump -- what the file set, one line a key.
+  * config: fix mercuryv2 -- the startup dump's key table gets answer_bw500 and [beacon].
+  * config: the startup dump names keys set at startup that the file doesn't write; ui_port no longer wraps.
+  * mfsk: the SNR's noise is the stream's own off-tone bins, not the bins outside the band.
+  * common: fix SHM error-path leaks and name buffer overflow in ring_buffer_posix.
+  * arq: a callee's teardown ends on a caller silent 120 s, not at the 180 s end wait.
+  * common: bound the Windows mutex/event names in circular_buf_init_shm.
+  * tnc: a control command ends at CR or LF, so a CR LF host is read.
+  * carousel: after an MFSK connect at a good SNR, the receiver probes the rung its reading starts on.
+  * modem: impulse noise blanker before the decoders, off by default ([audio] rx_blanker).
+  * ci: run a subset of the unit tests for Windows x64 under Wine.
+  * tests: printf for the test target's banners.
+  * cfg: ui_port out of range keeps the value before, whatever its size (#739 follow-up).
+  * docs: several receivers (receive-side MIMO), a design proposal.
+  * arq: a connect frame decoded on the control mode puts control on MFSK at the carousel's own line (-7.5 dB).
+  * Receive diversity: a second receiver (discussion #532).
+  * tests: test_arq_fsm builds on mingw (setenv/unsetenv over _putenv_s, #711 follow-up).
+  * arq: a callee the caller hung up on does not wait 240 s for a lost DISCONNECT.
+  * arq: the connect minor wraps to 0 for 2.0.
+  * modem: monitor decoders in parallel (#753).
+  * arq: the caller polls a control-deaf callee on the rung it listens on.
+  * modem: gateway beacon says its services; a 5-minute floor on the interval.
+  * carousel: 64-QAM as rung 7 on BW2300 and BW2750.
+  * ui: the status's peer_snr is how the peer says it hears us.
+  * audioio: say what a capture stall was (#762).
+  * arq: the ABORT's out-of-turn DISCONNECT keys on a provably clear channel (#662).
+  * tests: bench hooks — the integration bench can run a config, the channel's passband is a knob, the crypto bench pairs modes and takes a payload.
+  * gw_beacon: one service code a beacon, in turn (#760 follow-up).
+
+ -- Rafael Diniz <rafael@riseup.net>  Wed, 09 Dec 2026 19:28:09 +0000
+
+mercury (1.9.27-1) unstable; urgency=medium
+
+  * Release 1.9.27.
+  * README: the Mac App Store, and the Sailfish build at 1.9.26.
+  * tcp: turn a web page away by how its connection starts.
+  * macOS: logs go to ~/Library/Logs/Mercury; Soundcards re-lists devices (#556).
+  * modem/psk: a three-carrier differential QPSK rung (PSK3), rung 2 of BW2300 and BW2750.
+  * freedv: QAM16C2W's own clip drive, its SNR map, and a 50-iteration LDPC cap for 16-QAM.
+  * A data frame's spare room looks random; SNR maps refitted on random frames.
+  * macOS: settings go to ~/Library/Application Support/mercury; #681 doc follow-ups.
+  * docs: MFSK-PORT, the pattern connect confirm is gone since 6d8d2ccb.
+  * docs: JNOS, BW500 tops at QAM16N2 since 1.9.25.
+  * mfsk: no carrier sensed on a lost frame's tail.
+  * arq: a peer that missed our DISCONNECT is answered when it polls.
+  * carousel: the caller's lost-peer watchdog waits for the callee at the floor (#623).
+  * carousel: the callee's lost-peer watchdog waits for the caller's floor poll (#623 follow-up).
+  * carousel: the caller's watchdog waits for its silence past 240 s too (stacked on #697).
+  * carousel, modem: a short control frame (PSKC) to a peer that hears me well.
+  * arq: an ACCEPT from a minor that does not connect ends the call.
+  * arq: a CALL waits while its callee takes another caller.
+  * docs: a station calling scanning gateways sets call_mfsk500 = false.
+  * arq: name the protocol minors when a CALL of an older one is refused.
+  * fyne-ui: info flags read the config path without creating anything.
+  * docs: JNOS connection timeout for the wide/narrow MFSK fallback.
+  * mfsk: the burst behind another decodes as it does alone (#691).
+  * arq: a quiet peer's DISCONNECT still waits out its answer slot.
+  * carousel: continuation slots kept after a round, and reopened when S is heard continuing.
+  * freedv: optional early termination of LDPC decodes that are going nowhere.
+  * crypto: optional encryption of sessions and broadcast files, on 2.0.
+  * docs: 1.9.27 release notes, README compatibility and the docs index.
+  * tests: pace the idle queue fill in TestIdleDataClientOversizeWriteDroppedOnClose (flaky 1 in 3).
+  * modem: optional automatic notch for steady carriers in the received audio.
+  * docs: the 1.9.27 release notes list the carrier notch (#703).
+  * carousel: no probe near a threshold for a short message.
+  * docs: the 1.9.27 release notes list #667.
+
+ -- Rafael Diniz <rafael@riseup.net>  Thu, 03 Dec 2026 13:23:34 +0000
+
+mercury (1.9.26-1) unstable; urgency=medium
+
+  * Release 1.9.26.
+  * macos: the universal CLI, app and DMG target macOS 15.0, not the build machine's.
+  * carousel: a small message leaves a failing rung.
+  * carousel: a poll for a small answer asks only for the frames it takes.
+  * arq: the connect log names the carrier the handshake used.
+  * tcp: keep BPQ32 idle timer off a stalled inbound transfer (#392).
+  * arq: a session ended by a lost peer stops its keydown.
+  * modem: the frame-in-flight timer survives a pass with no decoder report.
+  * arq: arq:call_mfsk500, to call a scanning gateway without 27 s CALLs.
+  * carousel: no probe up from a rung that has delivered nothing.
+  * Fix flaky Integration Tests: rigctld reopen race, hold-test deadline, suite timeout.
+  * build: a build from a source archive (Download ZIP) knows its commit.
+  * arq: hold the host on PENDING into the accept fallback, so a late connect is not lost to a scanner hop.
+  * tcp: GATEWAY, DRIVELEVEL (incl. data power), refuse CONNECT ... VIA, whole-line parser.
+  * macos: the app's Info.plist carries Mercury's version, not fyne's 0.0.1.
+  * fyne-ui: the TX gain slider follows the engine's gain.
+  * arq: the accept fallback keeps the session's bandwidth for a late connect.
+  * modem: the pattern detectors look for the peer where its MFSK frames were measured.
+  * fyne-ui: send the TX gain once per drag, not per step.
+  * arq: a station whose watchdog gives up tells the peer once.
+  * carousel: a pattern keyed on time is not ignored as early.
+  * carousel: a start misread low follows the reading up.
+  * arq: ABORT leaves our DISCONNECT on the air.
+  * carousel: a lost poll does not score the rung it asked for.
+  * Makefile: track headers of the modem, host and iOS objects the top level builds.
+  * arq: a stale ACCEPT's DISCONNECT waits one reply guard.
+  * docs: 1.9.26 release notes, the docs index, spec §23 since 1.9.25.
+
+ -- Rafael Diniz <rafael@riseup.net>  Thu, 26 Nov 2026 15:14:16 +0000
+
 mercury (1.9.25-1) unstable; urgency=medium
 
   * Release 1.9.25.

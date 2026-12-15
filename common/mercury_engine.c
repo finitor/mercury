@@ -22,7 +22,10 @@
 #include "arq.h"
 #include "arq_events.h"
 #include "arq_protocol.h"
+#include "carousel.h"
 #include "modem.h"
+#include "modem_freedv.h"
+#include "gw_beacon.h"
 #include "broadcast.h"
 #include "defines_modem.h"
 #include "audioio/audioio.h"
@@ -32,6 +35,7 @@
 #include "cfg_utils.h"
 #include "ui_communication.h"
 #include "mercury_engine.h"
+#include "arq_crypto.h"
 #include "virtual_clock.h"
 #include "message_store.h"
 #include "mercury_version.h"
@@ -196,16 +200,32 @@ int mercury_engine_init(const mercury_config *cfg,
     arq_protocol_set_silence_fallback_s(cfg->silence_fallback_s);
     arq_protocol_set_call_max_s(cfg->call_max_s);
     arq_protocol_set_call_mfsk500(cfg->call_mfsk500);
+    arq_protocol_set_answer_bw500(cfg->answer_bw500);
+    car_set_rung7(cfg->rung7);
     arq_set_tx_mfsk_only(cfg->mfsk_tx_only);
     arq_set_max_keydown_s(cfg->max_keydown_s);
     modem_set_tx_gain(powf(10.0f, cfg->tx_gain_db / 20.0f));
     modem_set_tx_delay_ms(cfg->tx_delay_ms);
+    modem_set_rx_notch(cfg->rx_notch);
+    modem_set_rx_blanker(cfg->rx_blanker);
+    modem_set_diversity(cfg->div_enabled, cfg->div_udp_bind, cfg->div_udp_port,
+                        cfg->div_rate, cfg->div_channels, cfg->div_delay_ms);
+    modem_set_diversity_rtp(!strcmp(cfg->div_input, "rtp"), cfg->div_rtp_group,
+                            cfg->div_rtp_iface, cfg->div_rtp_port, cfg->div_rtp_ssrc);
+    modem_freedv_set_early_stop(cfg->rx_early_stop ? 1 : 0);
+    modem_freedv_set_acq_fold(cfg->rx_acq_fold ? 1 : 0);
     modem_set_busy_cfg((float)cfg->busy_threshold_db,
                        (float)cfg->busy_hysteresis_db,
                        (uint32_t)cfg->busy_on_debounce_ms,
                        (uint32_t)cfg->busy_hang_ms);
     modem_set_busy_detect_enabled(cfg->busy_detect);
     modem_set_busy_reseed_on_hop(cfg->busy_reseed_on_hop);
+    uint64_t beacon_services = 0;
+    bool beacon_services_ok =
+        gw_beacon_services_parse(cfg->beacon_services, &beacon_services) == 0;
+    gw_beacon_configure(cfg->beacon_enabled, cfg->beacon_interval_s,
+                        cfg->beacon_grid, cfg->beacon_frequency_hz,
+                        beacon_services_ok ? beacon_services : 0);
 
     /* ---- pick audio subsystem ---- */
     g_audio_system = audio_system;
@@ -266,10 +286,36 @@ int mercury_engine_init(const mercury_config *cfg,
             if (cfg->removed_keys & (1u << k))
                 HLOGW("engine", "[arq] %s in the configuration file is no longer "
                                 "used and is ignored; delete it", cfg_removed_key_name(k));
+        /* What the file set, one line a key, and where the daemon differs
+         * from it, now that there is somewhere for it to land.  With no file
+         * to read (a missing one is already said loudly on stderr), only
+         * what startup set: a flag, or the UI.  A run on the built-in
+         * defaults alone logs nothing here. */
+        cfg_log_settings((config_path && access(config_path, R_OK) == 0)
+                             ? config_path : NULL,
+                         cfg);
     }
     else
     {
         fprintf(stderr, "mercury_engine: async logger unavailable\n");
+    }
+
+    /* ---- ARQ session encryption ----
+     * Before any audio or radio is touched: an operator who configured
+     * encryption and cannot have it (no libsodium, no readable station key)
+     * gets a refusal to start, never a station quietly transmitting clear. */
+    {
+        arq_crypto_mode_t crypto_mode = ARQ_CRYPTO_OFF;
+
+        if (arq_crypto_mode_from_name(cfg->crypto_mode, &crypto_mode) != 0 ||
+            arq_crypto_configure(crypto_mode, cfg->crypto_key_file,
+                                 cfg->crypto_peers_dir) != 0)
+        {
+            fprintf(stderr, "mercury_engine: [crypto] mode = %s cannot be honoured; "
+                            "not starting\n", cfg->crypto_mode);
+            hermes_log_shutdown();
+            return -1;
+        }
     }
 
     /* ---- audio I/O ---- */
@@ -410,6 +456,27 @@ int mercury_engine_init(const mercury_config *cfg,
     }
 
     g_initialized = true;
+    if (cfg->beacon_grid[0] && !gw_beacon_grid_valid(cfg->beacon_grid))
+        HLOGW("engine", "[beacon] grid '%s' is not a Maidenhead locator: "
+                        "beacons go without one", cfg->beacon_grid);
+    if (!beacon_services_ok)
+        HLOGW("engine", "[beacon] services '%s' has a name Mercury doesn't know "
+                        "(hermes, uucp, nncp, chat, rms, p2p, bbs, other, dtn): beacons say no "
+                        "service", cfg->beacon_services);
+    if (cfg->beacon_enabled)
+    {
+        int iv; char grid[5]; uint32_t hz; uint64_t svc;
+        gw_beacon_get_config(&iv, grid, &hz, &svc);
+        char svc_names[48];
+        gw_beacon_services_format(svc, svc_names, sizeof(svc_names));
+        char freq[40];
+        if (hz) snprintf(freq, sizeof(freq), "%u Hz", (unsigned)hz);
+        else    snprintf(freq, sizeof(freq), "read from the radio");
+        HLOGI("engine", "Gateway beacon on: every %d s +/- 10 %% while listening, "
+                        "grid %s, frequency %s, services %s%s", iv, grid[0] ? grid : "none",
+              freq, svc_names[0] ? svc_names : "not said",
+              strchr(svc_names, ',') ? " (one a beacon, in turn)" : "");
+    }
     HLOGI("engine", "Mercury engine initialised");
     return 0;
 }

@@ -1,7 +1,15 @@
 # specs/rungs
 
 Rung agreement: the caller's rounds go on the rung the callee's payload
-decoder listens on, under any loss.  `docs/CAROUSEL-SPEC.md` §3.2 has the
+decoder listens on, under any loss.  The rung count is a parameter of every model here
+(`Rungs`), and none of the rules depends on which rung is the top: 2.0's
+rung 7 (64-QAM, BW2300 and BW2750 only, `CAR_NLEVELS` 8) adds no rule.  Both
+ends take the session's top from the bandwidth the connect agreed, as
+before; a frame naming a level over it is dropped like any corrupt frame.
+`[arq] rung7` (off by default) adds none either: off, a receiver never
+names rung 7 in its polls, which is one of the runs the models already
+have (a sized poll names any rung, `\E l \in Rungs`), and the sender's
+cap stays the session's top, so a peer with it on is still sent rung 7.  `docs/CAROUSEL-SPEC.md` §3.2 has the
 wire fields (a poll's `level`, and the ack-only poll that names a rung, #386).
 
     java -cp /opt/TLA+Toolbox/tla2tools.jar tlc2.TLC -workers 4 \
@@ -74,6 +82,9 @@ the MFSK floor by mistake: `FloorFallback` below covers that (#529).
 `test_car_explore oct27` (`cliff:-5` bidirectional, frames 0, 3 and 6 lost)
 is the regression test for the case the fall-back gets right.
 
+`DeafPoll` below covers the caller's control to a control-deaf callee going
+on the callee's rung.
+
 ## FloorFallback
 
 `RungAgreement` and `FloorSilence` combined (`FloorFallback.tla`): the
@@ -135,6 +146,58 @@ unconfirmed, since the last loss, at most `B`.
   S up either way.  Not seen in the sim yet.
 - Not modelled: the channel going down (`FloorSilence` covers it), time,
   KD_BOTH on the floor, and patterns as a separate signal.
+
+### A deaf S's ack (#736)
+
+`Deaf`: S hears M below the control mode for the whole session
+(`ctl_deaf`, carried in every frame), so M's control, its REQ and its poll
+for S's reply, goes on MFSK (`peer_ctl_on_floor`), which S decodes only bound
+to the floor, and M sends no KD_BOTH (`both_ok`).  S's ack names nothing
+(`s_idle_rung`), and S has a reply to each message, which M polls for: M's
+next keydown after an ack is either that poll or its next message, unasked.
+`AckRule` says what the ack does:
+
+- `"both"`, the code: S binds the floor (`send_poll_ex`), and M, on an ack
+  from a deaf S naming nothing, sends its next round there (`m_on_ctl`);
+- `"s"`: S's half alone, as #736 was first pushed: M keeps `tx_level`,
+  taking an ack's rung only above 0;
+- `"old"`: the code before: S stays on the rung of its last poll.
+
+`WastedAck`: keydowns sent where S does not listen, from a deaf S's ack
+until S keys again, at most `A`.
+
+- `FloorFallback_Deaf.cfg` (`"both"`): `Agree`, `WastedF` (`W = 2`, as for
+  an S that hears), `WastedFB`, `WastedAck` (`A = 1`) and `Delivered` hold:
+  no error, 2137 distinct states.  The 1 is the ack lost: M, not having it,
+  sends its next round on its old rung, and falls back to the floor after it.
+- `Mut_deafack.cfg` (`"old"`): violates `WastedAck`; `Mut_deafack_WastedF.cfg`
+  violates `WastedF` (`W = 2`); `Mut_deafack_Delivered.cfg`: `Delivered`
+  holds (8535 states), S's silence fallback brings it to the floor: the old
+  rule costs time, not delivery.  On air, 2026-12-04: VE4KLM missed four of
+  K7EK's MFSK polls in 85 s, KG9NI two in 90 s.
+- `Mut_deafack_s.cfg` (`"s"`): violates `Agree` (M heard S's ack, on a rung
+  S has left); `Mut_deafack_s_WastedF.cfg` violates `WastedF` (`W = 2`).
+- The smallest `A` that holds, by `FS`:
+
+  | `FS`       | 1 | 3 | 5 | 8 |
+  |------------|---|---|---|---|
+  | `"both"`   | 1 | 1 | 1 | 1 |
+  | `"s"`      | 1 | 1 | 1 | 1 |
+  | `"old"`    | 2 | 4 | 6 | 9 |
+
+  The old rule's waste is S's silence, `FS` polls, plus M's next round on
+  its last rung once S is at the floor.  `"s"` bounds it at one keydown
+  too, but on every message M writes after an ack, where `"both"` loses one
+  only when the ack is lost: in the sim (`stepa:-5:-8:T:15`, `T` 50-62 s,
+  20 seeds each) a 47-byte message written 28 s after the ack took 16.7 s
+  on average before #736, 41.3 s with `"s"` (the REQ, then a floor round)
+  and 20.6 s with `"both"` (a floor round, not an MFSK2K one); S's 3-byte
+  reply, 99.4 s before and 55.0 s with either.
+- Not modelled: S's deafness changing in the session (the decision is
+  `specs/ctldeaf`), and a peer of each version.  An `"old"` S with a
+  `"both"` M stays on its rung while M's next round goes on the floor: a
+  message M writes after the ack waits for S's silence fallback, as M's polls
+  did before #736.
 
 ## FloorSilence
 
@@ -208,6 +271,65 @@ fallback) does not take a fallen-back S off the floor.
   after 0 dB read -2.7, and a Winlink client's 74 bytes took 311 s in the
   sim.  An MFSK frame's reading now decides alone.
 
+### M's lost-peer watchdog (#623)
+
+With `LOST` > 0, M ends the session after `LOST` exchanges with nothing of
+S's heard (`car_lost_at`, `ARQ_CAR_PEER_LOST_MS`), and not before
+`FM + FS + 2` (`car_recover_by_ms`; see below for the move not yet made).  S may decode
+M's last DATAC16 control before the move while its own answers are lost, and
+then listens at the floor only `FS` exchanges after it.  M's next floor
+exchange is the first one S can hear.  `LOST` = 0 is no watchdog, which is
+how the checks above run (`LOST = 0  LT = 0`: 696 states, as before).
+
+A watchdog ends any session whose losses outlast it, so with `L` alone no
+finite mark keeps `Delivered`.  The question here is the race, not that.
+`LT` > 0 bounds the losses in all, and allows them only while the channel
+is up: the asymmetry that sets up the race (S hears M, M misses S), with a
+clean floor after the drop.
+
+    java -cp /opt/TLA+Toolbox/tla2tools.jar tlc2.TLC -workers 4 \
+        -metadir /tmp/tlc-floor -config FloorSilence_Lost.cfg FloorSilence.tla
+
+- `FloorSilence_Lost.cfg`: the defaults in exchanges of ~34 s (M keyed
+  every ~34 s in silence in the sim, nvis): `FM` = 5 (150 s), `FS` = 3
+  (90 s), `LOST` = 7 (240 s), `L` = `LT` = 5.  `Delivered` and `FloorHolds`
+  hold: no error, 4831 distinct states.
+- `Mut_fs_oldmark.cfg`: the mark at `LOST` alone, as before #623.  Violates
+  `Delivered` (4759 states).  The trace is the one in the issue: S decodes
+  M's control at the fourth silent exchange with its answers lost, M moves
+  to the floor at the fifth, S falls back at the seventh, and M's watchdog
+  ends the session there.
+- Checked for `FM` in 1..6, `FS` in 1..4, `LOST` in `FM + 1` ..
+  `FM + FS + 2`, `L` = `LT` = `FM`, `N` = 2 (108 runs, 76-5454 distinct
+  states).  The code's mark holds in all 108.  The old mark violates
+  `Delivered` in 60 of them: exactly those with `LOST` <= `FM + FS`.  At
+  `FM` = `FS` = 3 (M's shortcut after two unanswered REQs, `S_FALLBACK_MS`)
+  the old 240 s (`LOST` = 7) holds, as the sim found with data in flight.
+- The code bounds the move with no state: the first keydown end at or after
+  `heard_ms + SILENT_MS`, plus one floor exchange (in silence M keys at
+  least that often).  The model's `FM + FS + 2` counts from the move M
+  actually made, so it is the tighter of the two: the code's mark is at or
+  past it.  The code uses `SILENT_MS` even with two asks unanswered.  `reqs`
+  may reach 2 only after `heard_ms + S_FALLBACK_MS`, and the move then
+  comes on the `SILENT_MS` branch (sim, fade:-5, seed 1147).
+- What it costs: the time a caller takes to leave a vanished peer, every
+  frame lost from a connected session, in seconds after the loss (sim,
+  `script_bench dead`, 20 seeds, all equal):
+
+  | session | before #623 | #623 |
+  |---|---:|---:|
+  | idle, 2300 Hz | 240 | 336 |
+  | idle, BW500 | 259 | 402 |
+  | idle, `silence_fallback_s` 200 | 240 | 424 |
+  | data in flight, defaults | 237 | 331 |
+  | data in flight, BW500, `silence_fallback_s` 230 | 276 | 532 |
+
+  Meanwhile the caller polls an empty channel and does not take CALLs from
+  other stations.
+- Not modelled: the callee's own watchdog.  At BW500 it may fire with M's
+  first 27 s floor poll on the air (sim, fade:-5, 3 of 3000).  That is the
+  mirror case, left for a follow-up.
+
 #431 also brought two rules the model already had: at the silence, M's
 rounds go to the floor with its control (`MDeaf` sets `mRung`; the code
 kept the old rung for one more lost round), and after two unanswered asks
@@ -254,8 +376,22 @@ Which model covers the other 2.0 changes:
   when the poll goes on the floor (`round_overhead`): it changes only the
   goodput S scores rungs by, so S's choice; `RungAgreement` lets S name any
   rung, and agreement and delivery hold for whichever it names.
-- no direct probe while S's control goes on the floor (`choose_level`): it
-  only narrows the rungs S names, which `RungAgreement` leaves free.
+- the direct probe while S's control goes on the floor only where the peer
+  reads me well (`climb_direct`, #742): at least `CTL_DEAF_OFF_DB` +
+  `SNR_GATE_DB` (-3 dB, `peer_hears_me_db`, the connect's reading counting,
+  as the floor rounds carry none), and never to a peer that transmits MFSK
+  only (`CAR_DEAF_MFSK_TX`); below that the bar stays (the `nvisa:-10`
+  case).  It changes only which rung S names: `RungAgreement` names any rung
+  (`\E l \in Rungs`) and `FloorFallback` any of `All` while deaf, so
+  agreement and delivery hold for whichever it picks; the probe is the one
+  frame `deaf_rung` already allows under `CAR_DEAF_HARD`.  A rung that
+  brought nothing while S's control is on the floor, and every rung above
+  it, gets no direct probe and is not the argmax's pick until it delivers
+  (`floor_barred`; a Doppler spread, where the reading is good and no OFDM
+  frame decodes): that too only narrows which rung S names.  Rerun
+  2026-12-06 on 84d7b816: `RungAgreement.cfg`, `PollRung.cfg` and
+  `FloorFallback_Deaf.cfg`, no error (3234, 12487 and 2137 distinct states);
+  the models do not change with `floor_barred`.
 - a small message drops the loss margin on a rung delivering under 60 %
   (`short_rung`): it changes only which rung and how many frames a short
   poll asks for, which `RungAgreement` leaves free.
@@ -278,6 +414,13 @@ Which model covers the other 2.0 changes:
   the reading, less the gate, would start a session (`s_idle_rung`): both
   change only which rung is named, which `RungAgreement` leaves free.
   Rerun 2026-11-25: `RungAgreement.cfg` and `PollRung.cfg`, no error.
+- no probe of a rung within half the gate of its threshold for a short
+  message (`no_marginal_probe`, from S's `rx_next` and M's `m_start_recv`
+  and `offer_both`): the receiver asks on the best measured rung instead.
+  It only narrows the rung the receiver names, which `RungAgreement` leaves
+  free (any rung).  Rerun 2026-11-25: `RungAgreement.cfg` and `PollRung.cfg`,
+  no error; 2026-12-03, with M's paths and on mercuryv2 e845be23: every
+  rungs/ line of `specs/tlc.list`, 33 passed, 0 failed.
 - a connect heard only on MFSK starts deaf to the control mode
   (`CAR_DEAF_HARD`, arq_fsm.c), and an MFSK reading does not clear that;
   a deaf S may then name, for one frame, the rung its ladder chose
@@ -285,6 +428,102 @@ Which model covers the other 2.0 changes:
   mine, ends the deafness.  The probe is a sized poll naming a rung, which
   `RungAgreement` allows for any rung, so agreement and delivery hold; the
   deafness itself is the `ctl_deaf` decision of `specs/ctldeaf`.
+
+### M's mark before the move (silence past the watchdog)
+
+As #623 had it, M's mark went past `LOST` only once its control was on the
+floor (mutant `floorgate`).  With `silence_fallback_s` past the watchdog the
+move comes only after `LOST`, and M ended the session with the floor never
+tried.  The mark now holds whether the move has come or not.
+
+- `FloorSilence_Late.cfg`: ~260 s in exchanges of ~34 s, `FM` = 8, `FS` =
+  5 (156 s), `LOST` = `SLOST` = 7 (240 s), `L` = `LT` = 3, `N` = 2.
+  `Delivered` and `FloorHolds` hold: no error, 2219 distinct states.
+- `Mut_fs_floorgate.cfg`: the same with the mark held back until the move.
+  Violates `Delivered` (1991 states).
+- Checked for `FM` in 1..7, `FS` in 1..4, `LOST` in 2 .. `FM + 2`, `SLOST`
+  = 0, `L` = `LT` = `FM`, `N` = 2 (140 runs).  The code's mark holds in all
+  140.  `floorgate` violates `Delivered` in 60: exactly those with `LOST` <
+  `FM`.  The model's move comes at `FM` exactly; the code's comes at the
+  first keydown end at or after `SILENT_MS`, up to an exchange later, so
+  in the sim it bites already at 230 s, under the 240 s watchdog.
+- Sim (3,000 seeds a cell, fade:-5 and nvis, three scripts): caller-ended
+  sessions 14 -> 0 over `silence_fallback_s` 230, 260, 300 and BW500 with
+  230; means within 0.1 %.  An idle caller leaves a vanished peer at 481 s
+  with 230 and 588 s with 300, where it left at 240 s, the floor never
+  tried; with data in flight, at the defaults and at BW500, unchanged.
+
+### S's lost-peer watchdog (#623 follow-up)
+
+With `SLOST` > 0, S ends the session after `SLOST` exchanges with nothing of
+M's decoded, and not before M's control, moved by M's silence, has had a
+floor exchange with S listening there: `Max(FM + 1, FS) + 1` counted from
+S's last keydown (`car_recover_by_ms`, the callee's branch).  S's watchdog
+counts from the last frame it decoded, but M's silence counts from S's
+answer to it, which may end up to an exchange later (`sLate`: at BW500 a
+27 s MFSK keydown).  `SLOST = 0` is no watchdog on S, which is how every
+check above runs (696, 4831 and 4759 states, as before).
+
+    java -cp /opt/TLA+Toolbox/tla2tools.jar tlc2.TLC -workers 4 \
+        -metadir /tmp/tlc-floor -config FloorSilence_SLost.cfg FloorSilence.tla
+
+- `FloorSilence_SLost.cfg`: BW500 at the defaults in exchanges of ~64 s
+  (the floor exchange there): `FM` = 3 (150 s), `FS` = 2 (90 s), `LOST` =
+  `SLOST` = 4 (240 s), `L` = `LT` = 3, both watchdogs on.  `Delivered` and
+  `FloorHolds` hold: no error, 2197 distinct states.
+- `Mut_fs_soldmark.cfg`: S's mark at `SLOST` alone, as before.  Violates
+  `Delivered` (2197 states).  The trace is the sim's: S decodes M's message
+  and its answer ends late, the channel goes down, S falls back to the
+  floor, M's silence moves its control there, and S's watchdog ends the
+  session as M's first floor exchange comes.
+- Checked for `FM` in 1..6, `FS` in 1..4, `SLOST` in `FM + 1` ..
+  `Max(FM + 1, FS) + 2`, `LOST` = `SLOST`, `L` = `LT` = `FM`, `N` = 2 (76
+  runs).  The code's mark holds in all 76.  The old mark violates
+  `Delivered` in 34 of them: exactly those with `SLOST` <= `Max(FM, FS) + 1`.
+  At the 2300 Hz defaults (`FM` = 5, `FS` = 3, `SLOST` = 7) the old mark
+  holds; at BW500 (`FM` = 3, `FS` = 2, `SLOST` = 4) it does not.  The sim
+  agrees in the main (3,000 seeds a cell, before -> now, failed sessions,
+  all with the callee ending): BW500 fade:-5 3 -> 0, 18 -> 0 and 28 -> 0
+  over three scripts; at 2300 Hz only the longest script failed, 3 -> 0,
+  a sub-exchange margin the model's whole exchanges do not see.
+- The code counts from S's last keydown (`s_tx_end`), which the model's
+  `sLate` stands for, so it needs no state of its own.
+- What it costs: the time a callee takes to leave a vanished caller, every
+  frame lost from a connected session, in seconds after the loss (sim,
+  `script_bench dead` watching the callee, 20 seeds):
+
+  | session | before | now |
+  |---|---:|---:|
+  | idle, 2300 Hz | 235 | 249 |
+  | data in flight, 2300 Hz | 234 | 248 |
+  | idle, BW500 | 235 | 316 |
+  | idle, `silence_fallback_s` 200 | 235 | 299 |
+  | idle, BW500, `silence_fallback_s` 230 | 235 | 396 |
+
+  The caller's own times are as in the table above.
+
+## DeafPoll
+
+Where the caller's control goes to a control-deaf callee (`DeafPoll.tla`;
+`my_ctl_mode`, `m_key_plan`): the MFSK floor, or the rung the callee's
+payload decoder is on, which the caller keeps from the callee's last poll or
+pattern until its own round or a keydown that drew nothing.  `OnRung`: a
+control frame sent on a rung goes where the callee listens.  `AfterHeard`:
+after a keydown the callee answered and the caller heard, the next control
+frame goes where it listens, rung or floor; not when the callee's poll was
+lost and only the data sent with it came.
+
+- `DeafPoll.cfg`: the code's rules.  No error.
+- `Mut_dp_floor.cfg`, the code before, control always on the floor: violates
+  `AfterHeard` (K7EK to KG9NI, 7 Dec 2026).
+- `Mut_dp_noreset.cfg`, no reset when a keydown draws nothing: violates
+  `OnRung`.
+- `Mut_dp_noround.cfg`, no reset on the caller's round: violates `OnRung`.
+  The callee answers the round with its poll and data, the poll is lost, and
+  the caller keeps a rung from before the round.
+- `Mut_dp_pollonly.cfg`, only a poll or a pattern counted as an answer:
+  violates `AfterHeard`.  The callee's data answers the caller's poll and the
+  next poll drops to the floor.
 
 ## PollRung
 

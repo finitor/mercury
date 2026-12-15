@@ -969,6 +969,7 @@ static const char *sock_resolve_path(void)
 #include <netinet/in.h>
 #include <poll.h>
 
+#include "rtp_sock.h"
 #include "rtp_wire.h"
 
 #define RTP_DEFAULT_RX_GROUP   "239.255.72.1"
@@ -1016,31 +1017,6 @@ static bool rtp_parse_dev(const char *dev, const char *def_group, struct in_addr
             snprintf(iface, ifsz, "%s", comma + 1);
     }
     return inet_pton(AF_INET, buf, group) == 1 && IN_MULTICAST(ntohl(group->s_addr));
-}
-
-/* IPv4 address of iface (lo -> 127.0.0.1).  struct ip_mreq and
- * IP_MULTICAST_IF take the interface by address, which unlike ip_mreqn's
- * ifindex works on Linux, macOS and the BSDs alike. */
-static bool rtp_iface_addr(const char *iface, struct in_addr *addr)
-{
-    struct ifaddrs *ifs = NULL;
-    bool found = false;
-
-    if (!strcmp(iface, "lo") || !strcmp(iface, "lo0"))
-    {
-        addr->s_addr = htonl(INADDR_LOOPBACK);
-        return true;
-    }
-    if (getifaddrs(&ifs) != 0)
-        return false;
-    for (struct ifaddrs *i = ifs; i && !found; i = i->ifa_next)
-        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, iface))
-        {
-            *addr = ((struct sockaddr_in *) i->ifa_addr)->sin_addr;
-            found = true;
-        }
-    freeifaddrs(ifs);
-    return found;
 }
 
 static int rtp_open_rx(struct in_addr group, const char *iface)
@@ -1248,9 +1224,10 @@ static void *rtp_transport_thread(void *unused)
 
         /* Timestamp continuity: late/duplicate packets are dropped, a gap is
          * filled with silence (up to RTP_MAX_GAP_SAMPLES), a jump beyond that
-         * is a resync. */
+         * either way is a resync (a sender restarted with the same SSRC and
+         * lower timestamps would otherwise be dropped until they caught up). */
         int32_t gap = (int32_t)(h.ts - next_ts);
-        if (gap < 0 && !h.marker)
+        if (gap < 0 && gap >= -RTP_MAX_GAP_SAMPLES && !h.marker)
             continue;
         if (gap > 0 && gap <= RTP_MAX_GAP_SAMPLES && !h.marker)
         {
@@ -2302,6 +2279,11 @@ void *radio_capture_thread(void *device_ptr)
     uint32_t diag_reopens       = 0;
     bool     cap_reopened       = false;   /* no samples yet since the last reopen */
     uint64_t cap_heard_ms       = cap_last_data_ms;  /* last samples; reopens leave it */
+    /* What a stall was (#762): the longest this loop went without running
+     * since the last samples.  Near the whole stall, the thread was starved
+     * of CPU; a few ms, it ran and the device delivered nothing. */
+    uint64_t cap_poll_ms        = cap_last_data_ms;
+    uint64_t cap_max_gap_ms     = 0;
 
     /* Reached only after the device, rate and format checks above: the capture
      * path is fully validated and about to stream. */
@@ -2309,6 +2291,12 @@ void *radio_capture_thread(void *device_ptr)
 
     while (!mercury_stop && !audio_shutdown_)
     {
+        {
+            uint64_t now_poll = audioio_monotonic_ms();
+            if (now_poll - cap_poll_ms > cap_max_gap_ms)
+                cap_max_gap_ms = now_poll - cap_poll_ms;
+            cap_poll_ms = now_poll;
+        }
         r = audio->read(b, (const void **)&buffer);
         if (r < 0)
         {
@@ -2333,9 +2321,24 @@ void *radio_capture_thread(void *device_ptr)
                 /* One line per stall until it is called dead, then only with
                  * each lookup: 1380 of them told nothing (K7EK, 2026-11-10). */
                 if (!cap_rec.dead || rec)
+                {
+                    char why[96] = "";
+#if defined(AUDIOIO_ALSA_PULSE)
+                    if (audio == (ffaudio_interface *) &ffalsa)
+                    {
+                        unsigned xruns = 0;
+                        const char *state = "?";
+                        ffalsa_diag(b, &xruns, &state);
+                        snprintf(why, sizeof(why), "; ALSA state %s, %u overrun%s since open",
+                                 state, xruns, xruns == 1 ? "" : "s");
+                    }
+#endif
                     HLOGW("audio-cap",
-                          "capture stalled %llu ms, reopening device (reopen #%u)",
-                          (unsigned long long)(now - cap_last_data_ms), diag_reopens);
+                          "capture stalled %llu ms, reopening device (reopen #%u; "
+                          "longest gap between polls %llu ms%s)",
+                          (unsigned long long)(now - cap_last_data_ms), diag_reopens,
+                          (unsigned long long)cap_max_gap_ms, why);
+                }
                 if (cap_recover_act(rec, &cap_rec, cap_id, sizeof(cap_id), cap_name, &cap_said_where))
                     CAP_USE_ID();
                 audio->free(b);
@@ -2388,6 +2391,8 @@ void *radio_capture_thread(void *device_ptr)
                 }
                 if (rat_down) resamp_rat_reset(rat_down); else resamp_down_reset(&down_rs);
                 cap_last_data_ms = audioio_monotonic_ms();
+                cap_poll_ms = cap_last_data_ms;
+                cap_max_gap_ms = 0;
                 cap_reopened = true;
             }
             ffthread_sleep(CAP_POLL_MS);
@@ -2411,6 +2416,7 @@ void *radio_capture_thread(void *device_ptr)
         }
         cap_last_data_ms = audioio_monotonic_ms();
         cap_heard_ms = cap_last_data_ms;
+        cap_max_gap_ms = 0;
         diag_read_calls++;
         diag_last_read_bytes = r;
 
@@ -3250,6 +3256,23 @@ int audioio_init_buffers(void)
         // backend needs the fixed SHM names.
         capture_buffer  = circular_buf_init_shm(SIGNAL_BUFFER_SIZE, (char *) SIGNAL_INPUT);
         playback_buffer = circular_buf_init_shm(SIGNAL_BUFFER_SIZE, (char *) SIGNAL_OUTPUT);
+        if (!capture_buffer || !playback_buffer)
+        {
+            HLOGE("audio-shm", "failed to initialize SHM audio buffers");
+            if (capture_buffer)
+            {
+                circular_buf_destroy_shm(capture_buffer, SIGNAL_BUFFER_SIZE, (char *) SIGNAL_INPUT);
+                circular_buf_free_shm(capture_buffer);
+                capture_buffer = NULL;
+            }
+            if (playback_buffer)
+            {
+                circular_buf_destroy_shm(playback_buffer, SIGNAL_BUFFER_SIZE, (char *) SIGNAL_OUTPUT);
+                circular_buf_free_shm(playback_buffer);
+                playback_buffer = NULL;
+            }
+            return -1;
+        }
     }
     else
     {
