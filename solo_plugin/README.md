@@ -98,7 +98,8 @@ The plugin is pinned to the upstream commit named in [`CHANGELOG.md`](CHANGELOG.
    `docs/MODES.md`.
 4. Look at `ARQ_CONNECT_MINOR` in `datalink_arq/arq_protocol.h` and at upstream's release notes: they decide which
    Mercury versions the plugin can connect to.
-5. Check that the changes below are still there and still needed. Then clean, run all the tests above, and update the
+5. Disable any new workflow of upstream's (see "Release").
+6. Check that the changes below are still there and still needed. Then clean, run all the tests above, and update the
    commit and the compatibility table on the front page and in `CHANGELOG.md`.
 
 ## Changes to upstream's files
@@ -129,8 +130,9 @@ Tags carry the `solo-plugin-v` prefix so they never collide with upstream's `v1.
 pull requests into `feat/solo-plugin`, and by hand from the Actions page, and keeps the zips with the run. It tests the
 Windows DLL on Windows, and the others where they are built.
 
-Upstream's `Signer image` workflow runs on any tag and tries to upload to Rhizomatica's registry, which this fork can't
-do. Turn it off once for the fork, on the Actions page.
+Upstream's own workflows are disabled in this fork, on its Actions page. They test, build and sign Mercury itself, and
+one of them, `Signer image`, runs on any tag. A merge from upstream can bring in a new one, which starts out enabled: list
+them with `gh workflow list --all` and disable all but `Solo plugin`.
 
 ## Licence
 
