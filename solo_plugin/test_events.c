@@ -53,9 +53,46 @@ static void ends(void)
     expect_end("a call for us that came to nothing", (MercuryProtoState){.heard = true}, 5.0, "DISCONNECTED");
 }
 
+/* A frame coming in, from the core's lock to its end. */
+static void expect_notice(const char *what, MercuryProtoState *st, int held, const char *mode, const char *reason)
+{
+    SoloProtocolNotice n = {.struct_size = sizeof(n)};
+    const int ok = mercury_proto_take_notice(st, &n) == 1 && n.kind == SOLO_NOTICE_ARRIVAL && n.held == held &&
+                   strcmp(n.to, mode) == 0 && strcmp(n.reason, reason) == 0;
+    printf("%s: %s: held %d, \"%s\", \"%s\", %.1f s\n", ok ? "ok" : "FAIL", what, n.held, n.to, n.reason, n.waited_s);
+    if (!ok)
+        failures++;
+}
+
+static void arrivals(void)
+{
+    static MercuryProtoState st = {.magic = MERCURY_PROTO_MAGIC, .notices_on = true};
+    pthread_mutex_init(&st.ev_lock, NULL);
+    for (int i = 0; i < 100; ++i)
+        note_arrival_locked(&st, "MFSK500", 0.1);
+    for (int i = 0; i < 20; ++i)
+        note_arrival_locked(&st, "DATAC16", 0.1);
+    expect_notice("a control frame begins, the 500 Hz listener's locks left out", &st, 1, "MercuryV2-control", "");
+    note_frame(&st, 5.0, false, 0.0);
+    for (int i = 0; i < 5; ++i)
+        note_arrival_locked(&st, NULL, 0.1);
+    expect_notice("... and ends, read", &st, 0, "MercuryV2-control", "decoded");
+    for (int i = 0; i < 5; ++i)
+        note_arrival_locked(&st, "MFSK", 0.1);
+    for (int i = 0; i < 5; ++i)
+        note_arrival_locked(&st, NULL, 0.1);
+    expect_notice("a call in MFSK", &st, 1, "MercuryV2-mfsk", "");
+    expect_notice("... that came to nothing", &st, 0, "MercuryV2-mfsk", "");
+    if (st.notice_count != 0) {
+        printf("FAIL: %d notices too many\n", st.notice_count);
+        failures++;
+    }
+}
+
 int main(void)
 {
     ends();
+    arrivals();
     expect("CONNECTED N0AAA N0BBB 2300", "N0AAA", "CONNECTED N0BBB N0AAA 2300");         /* we called */
     expect("CONNECTED N0AAA N0BBB 2300", "N0BBB", "CONNECTED N0AAA N0BBB 2300");         /* they called */
     expect("CONNECTED N0AAA N0BBB-7 500", "N0BBB", "CONNECTED N0AAA N0BBB-7 500");       /* they called an alias */

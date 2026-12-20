@@ -39,6 +39,7 @@
 #include "modem_mfsk.h"
 #include "modem_psk.h"
 #include "solo/end_reason.h"
+#include "solo/notices.h"
 #include "solo/protocol_plugin.h"
 #include "tcp_interfaces.h"
 
@@ -149,6 +150,8 @@ typedef struct {
     int               notice_count;
     int               told_mode;    /* of my data, as last reported; -1: none in this session */
     int64_t           next_mode_look;
+    SoloArrival       arrival;
+    bool              just_read;    /* a frame was decoded since the last tick */
 
     pthread_mutex_t   bcast_lock;
     int               next_bcast_key;
@@ -262,8 +265,9 @@ static void note_frame(MercuryProtoState *st, double snr_db, bool has_cfo, doubl
             d->used = false;
         }
     }
-    st->heard    = true;
-    st->heard_at = st->samples;
+    st->heard     = true;
+    st->heard_at  = st->samples;
+    st->just_read = true;
     if (!st->up && !st->calling)
         return;  /* not known to be for us */
     if (st->burst_count >= MERCURY_BURST_CAP) {
@@ -300,6 +304,38 @@ static void count_acked(MercuryProtoState *st)
     pthread_mutex_unlock(&st->ev_lock);
 }
 
+static SoloProtocolNotice *new_notice_locked(MercuryProtoState *st, uint32_t kind)
+{
+    if (st->notice_count >= MERCURY_NOTICE_CAP) {
+        st->notice_head = (st->notice_head + 1) % MERCURY_NOTICE_CAP;
+        --st->notice_count;
+    }
+    SoloProtocolNotice *n = &st->notices[(st->notice_head + st->notice_count++) % MERCURY_NOTICE_CAP];
+    memset(n, 0, sizeof(*n));
+    n->kind = kind;
+    return n;
+}
+
+/* A frame coming in. The core shows this for its control frames and calls, not for data. Its 500 Hz MFSK listener is left
+ * out, as the core itself does where it counts: it locks onto noise for a whole frame at a time (modem.c,
+ * rx_inflight_call). */
+static void note_arrival_locked(MercuryProtoState *st, const char *core_mode, double step_s)
+{
+    const char *mode = NULL;
+    if (core_mode && strcmp(core_mode, "MFSK500") != 0)
+        mode = strcmp(core_mode, "MFSK") == 0 ? "MercuryV2-mfsk" : "MercuryV2-control";
+    const int edge = solo_arrival_step(&st->arrival, mode != NULL, mode, st->just_read, step_s);
+    st->just_read = false;
+    if (edge == 0)
+        return;
+    SoloProtocolNotice *n = new_notice_locked(st, SOLO_NOTICE_ARRIVAL);
+    n->held     = st->arrival.on;
+    n->waited_s = st->arrival.on ? 0.0 : st->arrival.duration_s;
+    snprintf(n->to, sizeof(n->to), "%s", st->arrival.mode);
+    if (!st->arrival.on && st->arrival.decoded)
+        snprintf(n->reason, sizeof(n->reason), "decoded");
+}
+
 /* Each change of the mode my data goes out in. The core doesn't show why, so only the first has a reason. */
 static void look_at_mode(MercuryProtoState *st)
 {
@@ -311,13 +347,7 @@ static void look_at_mode(MercuryProtoState *st)
         st->own_disc = true;
     const int mode = ok && snap.connected && snap.in_carousel ? snap.car_tx_mode : -1;
     if (st->up && st->notices_on && mode >= 0 && mode != st->told_mode) {
-        if (st->notice_count >= MERCURY_NOTICE_CAP) {
-            st->notice_head = (st->notice_head + 1) % MERCURY_NOTICE_CAP;
-            --st->notice_count;
-        }
-        SoloProtocolNotice *n = &st->notices[(st->notice_head + st->notice_count++) % MERCURY_NOTICE_CAP];
-        memset(n, 0, sizeof(*n));
-        n->kind = SOLO_NOTICE_MODE;
+        SoloProtocolNotice *n = new_notice_locked(st, SOLO_NOTICE_MODE);
         if (st->told_mode >= 0)
             snprintf(n->from, sizeof(n->from), "%s", mode_name_short(st->told_mode));
         else
@@ -336,8 +366,13 @@ static void look_at_mode(MercuryProtoState *st)
 static void tick(MercuryProtoState *st, size_t n_samples)
 {
     const bool active = st->connect_pending || arq_session_active();
+    const char *arriving = NULL;
+    if (atomic_load(&st->ptt_on) || !modem_rx_frame_in_flight(&arriving, NULL))
+        arriving = NULL;
     pthread_mutex_lock(&st->ev_lock);
     st->samples += (int64_t)n_samples;
+    if (st->notices_on)
+        note_arrival_locked(st, arriving, (double)n_samples / MERCURY_RATE_HZ);
     if (active)
         st->over_since = -1;
     else if (st->over_since < 0)
@@ -1097,6 +1132,8 @@ static int mercury_proto_set_option(void *state, const char *key, const char *va
         st->notices_on = strcmp(value, "1") == 0;
         if (!st->notices_on)
             st->notice_count = 0;
+        memset(&st->arrival, 0, sizeof(st->arrival));
+        st->just_read = false;
         pthread_mutex_unlock(&st->ev_lock);
         return 0;
     }
