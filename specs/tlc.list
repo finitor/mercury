@@ -66,6 +66,14 @@ connect   ConnectCarrier_f4_emfsk          ConnectCarrier     ok                
 connect   ConnectCarrier_f4_emfsk_floor    ConnectCarrier     ok                     quick -deadlock
 connect   ConnectCarrier_f4_floor          ConnectCarrier     ok                     quick -deadlock
 connect   ConnectCarrier_floor             ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan              ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_cemfsk       ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_cmfsk        ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_cmfsk_floor  ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_early        ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_emfsk        ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_emfsk_floor  ConnectCarrier     ok                     quick -deadlock
+connect   ConnectCarrier_scan_floor        ConnectCarrier     ok                     quick -deadlock
 connect   ConnectCarrier_sense             ConnectCarrier     ok                     quick -deadlock
 connect   ConnectHandshake                 ConnectHandshake   ok                     quick
 connect   ConnectHandshake_big             ConnectHandshake   ok                     quick
@@ -79,6 +87,7 @@ connect   ConnectHandshake_oldC            ConnectHandshake   ok                
 connect   ConnectHandshake_oldC20          ConnectHandshake   SameLadder             quick
 connect   ConnectHandshake_oldC24          ConnectHandshake   ok                     quick
 connect   ConnectHandshake_oldE            ConnectHandshake   ok                     quick
+connect   ConnectHandshake_oneid           ConnectHandshake   ok                     quick
 connect   Mut_anyaccept                    ConnectHandshake   ok                     quick
 connect   Mut_anyframe                     CallHold           Bounded                quick
 connect   Mut_bwleak                       ConnectHandshake   NoDoom                 quick
@@ -95,6 +104,9 @@ connect   Mut_mixed                        ConnectHandshake   SameLadder        
 connect   Mut_nowindow                     ConnectHandshake   SameLadder             quick
 connect   Mut_narrowanswer                 ConnectHandshake   NarrowOff              quick
 connect   Mut_narrowinarq                  ConnectHandshake   NoDeafRedial           quick
+connect   Mut_scandeep                     ConnectCarrier     ScanCarriers           quick -deadlock
+connect   Mut_scanrush                     ConnectCarrier     Connects               quick -deadlock
+connect   Mut_scansense                    ConnectCarrier     NoOverlap              quick -deadlock
 connect   Mut_noalt                        ConnectCarrier     ok                     quick -deadlock
 connect   Mut_noceiling                    CallHold           Bounded                quick
 connect   Mut_nodecwait                    ConnectCarrier     ok                     quick -deadlock
@@ -106,6 +118,8 @@ connect   Mut_remeasure                    ConnectHandshake   NoDoom            
 connect   Mut_renonce                      ConnectHandshake   NoDoom                 quick
 connect   Mut_samerelease                  CallHold           NoOverlap              quick
 connect   Mut_staletake                    ConnectHandshake   NoDeadAnswer           quick
+connect   Mut_zanyaccept                   ConnectHandshake   AgreeZ                 quick
+connect   Mut_zreanswer                    ConnectHandshake   AgreeZ                 quick
 ctldeaf   CtlDeaf                          CtlDeaf            ok                     quick
 ctldeaf   Mut_fellback                     CtlDeaf            LossNeedsAsks          quick
 ctldeaf   Mut_nohold                       CtlDeaf            LossEnds               quick
@@ -122,6 +136,7 @@ rungs     FloorFallback                    FloorFallback      ok                
 rungs     FloorFallback_FS8                FloorFallback      ok                     quick
 rungs     FloorFallback_Deaf               FloorFallback      ok                     quick
 rungs     FloorSilence                     FloorSilence       ok                     quick
+rungs     FloorSilence_Alternate           FloorSilence       ok                     quick
 rungs     FloorSilence_Late                FloorSilence       ok                     quick
 rungs     FloorSilence_Lost                FloorSilence       ok                     quick
 rungs     FloorSilence_SLost               FloorSilence       ok                     quick
@@ -137,6 +152,7 @@ rungs     Mut_dp_noround                   DeafPoll           OnRung            
 rungs     Mut_dp_pollonly                  DeafPoll           AfterHeard             quick
 rungs     Mut_fb_six                       FloorFallback      WastedFB               quick
 rungs     Mut_fb_six_FS8                   FloorFallback      WastedFB               quick
+rungs     Mut_fs_anycarrier                FloorSilence       Delivered              quick
 rungs     Mut_fs_floorgate                 FloorSilence       Delivered              quick
 rungs     Mut_fs_lagread                   FloorSilence       FloorHolds             quick
 rungs     Mut_fs_noread                    FloorSilence       Delivered              quick
@@ -158,9 +174,17 @@ rungs     PollRung                         PollRung           ok                
 rungs     PollRung_dark                    PollRung           ok                     quick
 rungs     RungAgreement                    RungAgreement      ok                     quick
 rungs     WastedF_Zero                     RungAgreement      WastedF                quick
+teardown  EndId                            EndId              ok                     quick
+teardown  EndId_callee                     EndId              ok                     quick
+teardown  EndId_lossy                      EndId              IdsApart               quick
+teardown  EndId_mfsk                       EndId              ok                     quick
+teardown  EndId_mfsk500                    EndId              ok                     quick
+teardown  EndId_retry                      EndId              NoOverlap              quick
 teardown  Foreign                          SessionTeardown    NoKill                 quick
 teardown  ForeignEnd                       SessionTeardown    ok                     long
 teardown  ForeignPattern                   SessionTeardown    ok                     long
+teardown  IdIdle                           IdIdle             ok                     quick
+teardown  IdIdle_overlap                   IdIdle             NoOverlap              quick
 teardown  Mut_abortnow                     SessionTeardown    Clean                  quick
 teardown  Mut_abortsilent                  SessionTeardown    Clean                  quick
 teardown  Mut_aborttwice                   SessionTeardown    ToldOnce               quick
@@ -171,6 +195,16 @@ teardown  Mut_crossedsilent                SessionTeardown    Clean             
 teardown  Mut_endheld                      SessionTeardown    NoLostWord             quick
 teardown  Mut_endsilence                   SessionTeardown    NoCut                  quick
 teardown  Mut_holdlate                     SessionTeardown    HoldOwnSession         quick
+teardown  Mut_idcallnow                    IdIdle             NoCarry                quick
+teardown  Mut_idcap                        IdIdle             NeverOver              quick
+teardown  Mut_idcarry                      IdIdle             NoCarry                quick
+teardown  Mut_idearly                      IdIdle             OnlyIdle               quick
+teardown  Mut_idkeep                       IdIdle             NoCarry                quick
+teardown  Mut_idnodrop                     IdIdle             InTime                 quick
+teardown  Mut_idnohold                     IdIdle             HostWaits              quick
+teardown  Mut_idsamewait                   EndId              NoOverlap              quick
+teardown  Mut_idtail                       IdIdle             OnlyIdle               quick
+teardown  Mut_idwaitans                    IdIdle             NoWaitAnswer           quick
 teardown  Mut_ignorepattern                SessionTeardown    Clean                  quick
 teardown  Mut_lingerconnect                SessionTeardown    NoRevive               quick
 teardown  Mut_lostsilent                   SessionTeardown    NoSilentEnd            quick
@@ -193,7 +227,11 @@ teardown  SessionTeardown_abort_lossy      SessionTeardown    ok                
 teardown  SessionTeardown_linger           SessionTeardown    ok                     long
 teardown  SessionTeardown_linger_lossy     SessionTeardown    ok                     huge
 teardown  SessionTeardown_lossy            SessionTeardown    ok                     long
+teardown  SessionTeardown_oneid            SessionTeardown    ok                     quick
 turns     AbortKey                         AbortKey           ok                     quick
+turns     AbortMiss                        AbortKey           ok                     quick
+# the residual the README records (a keydown nothing senses or decodes): not a mutant, expected to violate
+turns     AbortMiss_unseen                 AbortKey           NoOverlap              quick
 turns     CarouselTurns                    CarouselTurns      ok                     long
 turns     CarouselTurns_div                CarouselTurns      ok                     quick
 turns     CarouselTurns_div_mfsk           CarouselTurns      ok                     quick
@@ -222,6 +260,7 @@ turns     Mut_late                         CarouselTurns      NoOverlap         
 turns     Mut_lingerdecode                 CarouselTurns      NoOverlap              quick
 turns     Mut_lingerfit                    CarouselTurns      NoOverlap              quick
 turns     Mut_long                         CarouselTurns      NoOverlap              quick
+turns     Mut_nodecode                     AbortKey           NoOverlapSeen          quick
 turns     Mut_nogrid                       CarouselTurns      NoOverlap              quick
 turns     Mut_nologdisc                    CarouselTurns      NoOverlap              quick
 turns     Mut_noreopen                     CarouselTurns      NoKnownContOverlap     quick

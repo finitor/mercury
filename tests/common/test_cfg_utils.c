@@ -58,8 +58,27 @@ void test_defaults_match_constants(void)
     TEST_ASSERT_FALSE(c.trace);
     TEST_ASSERT_FALSE(c.log_utc);   /* local time unless asked */
     TEST_ASSERT_EQUAL_INT(20, c.log_max_mb);
+    TEST_ASSERT_FALSE(c.log_daily);   /* one file unless asked */
+    TEST_ASSERT_EQUAL_INT(30, c.log_keep_days);
     TEST_ASSERT_TRUE(c.call_mfsk500);   /* 1.9.25's CALLs unless asked */
+    TEST_ASSERT_FALSE(c.call_scanning);
     TEST_ASSERT_TRUE(c.answer_bw500);   /* BW500 callers answered unless asked */
+}
+
+/* The busy detector clears at threshold less hysteresis over the floor; on
+ * plain noise the loudest band sits about 4 dB over it, so a pair must leave
+ * at least CFG_BUSY_RELEASE_DB_MIN (6 dB), or BUSY may never clear. */
+void test_busy_release_level_floor(void)
+{
+    TEST_ASSERT_EQUAL_INT(6, CFG_BUSY_RELEASE_DB_MIN);
+    TEST_ASSERT_TRUE(cfg_busy_release_ok(10, 3));    /* the defaults: 7 dB */
+    TEST_ASSERT_TRUE(cfg_busy_release_ok(9, 3));     /* 6 dB: the floor    */
+    TEST_ASSERT_TRUE(cfg_busy_release_ok(6, 0));
+    TEST_ASSERT_TRUE(cfg_busy_release_ok(40, 20));
+    TEST_ASSERT_FALSE(cfg_busy_release_ok(8, 3));    /* 5 dB */
+    TEST_ASSERT_FALSE(cfg_busy_release_ok(10, 5));
+    TEST_ASSERT_FALSE(cfg_busy_release_ok(3, 3));    /* 0 dB */
+    TEST_ASSERT_FALSE(cfg_busy_release_ok(3, 0));    /* the lowest threshold needs no less than 6 */
 }
 
 /* Set non-default values, write, read back, assert preserved. */
@@ -84,6 +103,7 @@ void test_arq_tunables_roundtrip(void)
     w.rx_early_stop               = true;   /* non-default: proves it round-trips */
     w.rx_acq_fold                 = true;   /* non-default: proves it round-trips */
     w.call_mfsk500                = false;  /* non-default: proves it round-trips */
+    w.call_scanning               = true;
     w.answer_bw500                = false;  /* non-default: proves it round-trips */
     snprintf(w.input_device, sizeof(w.input_device), "{0.0.1.00000000}.{c64a8dfa}");
     snprintf(w.input_device_name, sizeof(w.input_device_name), "Microphone (3- USB Audio CODEC )");
@@ -110,6 +130,7 @@ void test_arq_tunables_roundtrip(void)
     TEST_ASSERT_TRUE(r.rx_early_stop);
     TEST_ASSERT_TRUE(r.rx_acq_fold);
     TEST_ASSERT_FALSE(r.call_mfsk500);
+    TEST_ASSERT_TRUE(r.call_scanning);
     TEST_ASSERT_FALSE(r.answer_bw500);
     TEST_ASSERT_EQUAL_STRING("{0.0.1.00000000}.{c64a8dfa}", r.input_device);
     TEST_ASSERT_EQUAL_STRING("Microphone (3- USB Audio CODEC )", r.input_device_name);
@@ -1401,11 +1422,59 @@ void test_log_max_mb_roundtrips(void)
     TEST_ASSERT_EQUAL_INT(CFG_LOG_MAX_MB_DEFAULT, r.log_max_mb);
 }
 
+/* main:log_daily and main:log_keep_days round-trip, 0 (keep all) included;
+ * out of range keeps the default. */
+void test_log_daily_roundtrips(void)
+{
+    mercury_config w, r;
+    cfg_set_defaults(&w);
+    w.log_daily = true;
+    w.log_keep_days = 0;
+    TEST_ASSERT_TRUE(cfg_write(&w, TMP));
+    cfg_set_defaults(&r);
+    TEST_ASSERT_TRUE(cfg_read(&r, TMP));
+    TEST_ASSERT_TRUE(r.log_daily);
+    TEST_ASSERT_EQUAL_INT(0, r.log_keep_days);
+
+    w.log_keep_days = -1;
+    TEST_ASSERT_TRUE(cfg_write(&w, TMP));
+    cfg_set_defaults(&r);
+    TEST_ASSERT_TRUE(cfg_read(&r, TMP));
+    TEST_ASSERT_EQUAL_INT(CFG_LOG_KEEP_DAYS_DEFAULT, r.log_keep_days);
+}
+
+/* #506/#803: a mistyped [compression] mode is refused with an error, and cfg_read
+ * returns false -- once.  It freed the ini dictionary itself, which cfg_read
+ * frees again, so the daemon died on "double free detected" instead of
+ * printing the message.  Run under ASan/UBSan this is the double free; plain,
+ * it is the return value. */
+void test_cfg_read_refuses_a_bad_compression_mode(void)
+{
+    FILE *f = fopen(TMP, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("[compression]\nmode = on\n", f);
+    fclose(f);
+    mercury_config r;
+    cfg_set_defaults(&r);
+    TEST_ASSERT_FALSE(cfg_read(&r, TMP));
+    f = fopen(TMP, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("[compression]\nmode = off\n", f);
+    fclose(f);
+    cfg_set_defaults(&r);
+    TEST_ASSERT_EQUAL_STRING("host", r.compression_mode);   /* the host's COMPRESSION decides */
+    TEST_ASSERT_TRUE(cfg_read(&r, TMP));
+    TEST_ASSERT_EQUAL_STRING("off", r.compression_mode);
+    remove(TMP);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_busy_release_level_floor);
     RUN_TEST(test_log_utc_roundtrips);
     RUN_TEST(test_log_max_mb_roundtrips);
+    RUN_TEST(test_log_daily_roundtrips);
     RUN_TEST(test_tcp_ports_default_and_roundtrip);
     RUN_TEST(test_config_without_tcp_ports_keeps_the_defaults);
     RUN_TEST(test_tcp_port_range_keeps_the_value_and_the_edges_are_pinned);
@@ -1454,6 +1523,7 @@ int main(void)
     RUN_TEST(test_config_written_file_has_no_unknown_keys);
     RUN_TEST(test_gpio_ptt_config_roundtrips);
     RUN_TEST(test_cm108_report_encoding);
+    RUN_TEST(test_cfg_read_refuses_a_bad_compression_mode);
     RUN_TEST(test_cm108_linux_device_path_validation);
     return UNITY_END();
 }

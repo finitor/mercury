@@ -269,7 +269,7 @@ FYNE_UI_BIN   = mercury-ui.exe
 MINGW_GO_CC   = x86_64-w64-mingw32-gcc
 
 .PHONY: check-host-link host-ldflags ios-app fyne-ui-ios fyne-ui-ios-ipa fyne-ui-android fyne-ui-android-aab android-prep
-.PHONY: all install internal_deps utils clean doxygen doxygen-clean windows windows-zip windows-installer-signed windows-installer-stage check-installer-names fyne-ui fyne-ui-macos fyne-ui-macos-dmg macos-universal fyne-ui-macos-universal fyne-ui-macos-universal-dmg fyne-ui-macos-appstore-pkg sign-macos-bin macos-notarize-dmg fyne-ui-windows windows-installer test integration-test integration-test-random tla tla-quick FORCE
+.PHONY: all install internal_deps utils clean doxygen doxygen-clean windows windows-zip windows-installer-signed windows-installer-stage check-installer-names fyne-ui fyne-ui-appimage fyne-ui-macos fyne-ui-macos-dmg macos-universal fyne-ui-macos-universal fyne-ui-macos-universal-dmg fyne-ui-macos-appstore-pkg sign-macos-bin macos-notarize-dmg fyne-ui-windows windows-installer test integration-test integration-test-random tla tla-quick FORCE
 
 prefix ?= /usr
 bindir ?= $(prefix)/bin
@@ -290,6 +290,10 @@ else
 BINARY = mercury
 endif
 
+# The carousel's payload-compression backend (#506): PPMd7 from the LZMA SDK,
+# vendored, so there is no library and no build flag.
+CAR_COMP_OBJ = datalink_arq/car_comp.o datalink_arq/ppmd7/Ppmd7.o datalink_arq/ppmd7/Ppmd7Enc.o \
+               datalink_arq/ppmd7/Ppmd7Dec.o
 LDFLAGS=$(FFAUDIO_LINKFLAGS) -lm $(HAMLIB_LDFLAGS) $(HIDAPI_LDFLAGS) $(ATOMIC_LDFLAGS) $(WS_TLS_LDFLAGS) $(CRYPTO_LDFLAGS) $(FFTW3F_LDFLAGS) $(LIBGPIOD_LDFLAGS)
 
 # The modules a host program can replace, one implementation per build
@@ -330,16 +334,35 @@ MERCURY_LINK_INPUTS = \
 	main.o common/cfg_utils.o $(HOST_INI_OBJS) \
 	datalink_arq/arq.o datalink_arq/arq_trace.o datalink_arq/arq_tnc.o datalink_arq/arith.o datalink_arq/arq_channels.o \
 	datalink_arq/arq_fsm.o datalink_arq/arq_protocol.o datalink_arq/arq_timing.o datalink_arq/arq_modem.o datalink_arq/arq_crypto.o common/noise_kk.o \
-	datalink_arq/carousel.o datalink_arq/rs_erasure.o \
+	datalink_arq/carousel.o datalink_arq/rs_erasure.o $(CAR_COMP_OBJ) \
 	datalink_broadcast/broadcast.o datalink_broadcast/kiss.o modem/modem.o \
 	modem/modem_freedv.o modem/modem_mfsk.o modem/mfsk/mfsk.o modem/mfsk/mfsk_ofdm.o modem/mfsk/mfsk_sync.o \
 	modem/mfsk/mfsk_ldpc.o modem/mfsk/mfsk_ldpc_1_16.o modem/mfsk/mfsk_ldpc_2_16.o modem/mfsk/mfsk_ldpc_3_16.o \
 	modem/mfsk/mfsk_ldpc_5_16.o modem/mfsk/mfsk_ldpc_8_16.o modem/modem_psk.o modem/modem_ctl.o modem/psk/mpsk.o modem/framer.o modem/channel_busy.o modem/monitor_frame.o modem/rx_notch.o modem/rx_blanker.o modem/rx_diversity.o modem/gw_beacon.o modem/station_id.o modem/freedv/libfreedvdata.a \
 	$(HOST_AUDIO_OBJS) common/os_interop.o $(HOST_SHM_OBJS) common/crc6.o common/hermes_log.o common/virtual_clock.o \
-	common/chan.o common/queue.o common/mercury_engine.o common/mercury_cli.o common/mercury_modes.o common/message_store.o data_interfaces/tcp_interfaces.o data_interfaces/net.o \
+	common/chan.o common/queue.o common/mercury_engine.o audioio/audio_fallback.o common/mercury_cli.o common/mercury_modes.o common/message_store.o data_interfaces/tcp_interfaces.o data_interfaces/net.o \
 	gui_interface/ui_communication.o gui_interface/ui_status.o gui_interface/ui_devices.o gui_interface/ui_history.o \
 	gui_interface/websocket/ws_json.o $(HOST_UI_OBJS) \
 	$(HOST_RADIO_OBJS)
+
+# Windows version information (product name and version, shown in the file's
+# Properties and checked by the code-signing service's metadata rules).
+# mercury.exe links it as an object; the Go UI picks up a .syso placed in its
+# package directory.  Same product name and version in both programs and in
+# the installer (installer.iss MyAppName/MyAppVersion).
+MINGW_WINDRES ?= x86_64-w64-mingw32-windres
+WIN_PRODUCT    = Mercury HF Modem
+WIN_VERNUM     = $(subst .,$(comma),$(MERCURY_VERSION))$(comma)0
+WIN_VERSION_RES = mercury_version_w64.o
+WIN_UI_VERSION_RES = $(FYNE_UI_DIR)/rsrc_windows_amd64.syso
+# win_version_res <file name> <description> <output>
+win_version_res = sed -e 's/@VERSION@/$(MERCURY_VERSION)/g' -e 's/@VERNUM@/$(WIN_VERNUM)/g' \
+	-e 's/@PRODUCT@/$(WIN_PRODUCT)/g' -e 's/@NAME@/$(1)/g' -e 's/@DESC@/$(2)/g' \
+	windows-installer/version.rc.in > $(3).rc && \
+	$(MINGW_WINDRES) -O coff -i $(3).rc -o $(3) && rm -f $(3).rc
+ifeq ($(OS),Windows_NT)
+MERCURY_LINK_INPUTS += $(WIN_VERSION_RES)
+endif
 
 all: internal_deps utils
 ifeq ($(HAVE_HAMLIB),1)
@@ -390,6 +413,9 @@ $(HIDAPI_W64_DIR)/hid.o: $(HIDAPI_W64_DIR)/src/hid.c
 # macOS with only the Xcode command line tools still gets CM108 PTT.
 $(HIDAPI_MACOS_DIR)/hid.o: $(HIDAPI_MACOS_DIR)/src/hid.c
 	$(CC) -MMD -MP -O2 -I$(HIDAPI_MACOS_DIR)/include -c $< -o $@
+
+audioio/audio_fallback.o: audioio/audio_fallback.c audioio/audio_fallback.h
+	$(MAKE) -C audioio audio_fallback.o
 
 internal_deps: .git_hash_stamp
 	$(MAKE) -C modem
@@ -473,13 +499,13 @@ MERCURY_CORE_OBJS = \
 	common/cfg_utils.o $(HOST_INI_OBJS) \
 	datalink_arq/arq.o datalink_arq/arq_trace.o datalink_arq/arq_tnc.o datalink_arq/arith.o datalink_arq/arq_channels.o \
 	datalink_arq/arq_fsm.o datalink_arq/arq_protocol.o datalink_arq/arq_timing.o datalink_arq/arq_modem.o datalink_arq/arq_crypto.o common/noise_kk.o \
-	datalink_arq/carousel.o datalink_arq/rs_erasure.o \
+	datalink_arq/carousel.o datalink_arq/rs_erasure.o $(CAR_COMP_OBJ) \
 	datalink_broadcast/broadcast.o datalink_broadcast/kiss.o \
 	modem/modem.o modem/modem_freedv.o modem/modem_mfsk.o modem/mfsk/mfsk.o modem/mfsk/mfsk_ofdm.o modem/mfsk/mfsk_sync.o \
 	modem/mfsk/mfsk_ldpc.o modem/mfsk/mfsk_ldpc_1_16.o modem/mfsk/mfsk_ldpc_2_16.o modem/mfsk/mfsk_ldpc_3_16.o \
 	modem/mfsk/mfsk_ldpc_5_16.o modem/mfsk/mfsk_ldpc_8_16.o modem/modem_psk.o modem/modem_ctl.o modem/psk/mpsk.o modem/framer.o modem/channel_busy.o modem/monitor_frame.o modem/rx_notch.o modem/rx_blanker.o modem/rx_diversity.o modem/gw_beacon.o modem/station_id.o \
 	common/os_interop.o $(HOST_SHM_OBJS) common/crc6.o common/hermes_log.o common/virtual_clock.o \
-	common/chan.o common/queue.o common/mercury_engine.o common/mercury_cli.o common/mercury_modes.o common/message_store.o \
+	common/chan.o common/queue.o common/mercury_engine.o audioio/audio_fallback.o common/mercury_cli.o common/mercury_modes.o common/message_store.o \
 	data_interfaces/tcp_interfaces.o data_interfaces/net.o \
 	gui_interface/ui_communication.o gui_interface/ui_status.o gui_interface/ui_devices.o gui_interface/ui_history.o \
 	gui_interface/websocket/ws_json.o $(HOST_UI_OBJS) \
@@ -528,7 +554,7 @@ host/%.o: host/%.c host/mercury_host.h
 host/api_host.w64.o: host/api_host.c host/mercury_host.h
 	$(MINGW_CC) $(HOST_CFLAGS) -c $< -o $@
 
-libmercury_host.a: internal_deps $(BCAST_FILE_OBJS) $(MODEM_TOP_OBJS) $(HOST_AUDIO_OBJS) $(HOST_RADIO_OBJS) $(HOST_UI_OBJS) $(HOST_API_OBJS)
+libmercury_host.a: internal_deps audioio/audio_fallback.o $(BCAST_FILE_OBJS) $(MODEM_TOP_OBJS) $(HOST_AUDIO_OBJS) $(HOST_RADIO_OBJS) $(HOST_UI_OBJS) $(HOST_API_OBJS)
 ifneq ($(MERCURY_HOST),daemon)
 	$(error libmercury_host.a is the daemon build: make libmercury_host.a MERCURY_HOST=daemon)
 endif
@@ -607,6 +633,11 @@ fyne-ui: libmercury_core.a
 		-ldflags "-X main.coreBuildID=$$(cksum $(abspath libmercury_core.a) | cut -d' ' -f1)" \
 		-o $(abspath mercury-ui) .
 	@echo "  -> mercury-ui"
+
+# Linux AppImage bundle (x86_64 or aarch64).  Bundles mercury-ui and its
+# non-system shared libraries into Mercury-<version>-<arch>.AppImage.
+fyne-ui-appimage: fyne-ui
+	packaging/appimage/build-appimage.sh
 
 # Package the native executable in Mercury.app with its Info.plist and icon.
 # Requires the tool:  go install fyne.io/tools/cmd/fyne@latest
@@ -1317,7 +1348,13 @@ windows-zip: windows fyne-ui-windows
 
 WINDOWS_INSTALLER_DIR = windows-installer
 
-fyne-ui-windows: libmercury_core_w64.a
+$(WIN_VERSION_RES): windows-installer/version.rc.in common/mercury_version.h
+	$(call win_version_res,mercury.exe,Mercury HF modem,$@)
+
+$(WIN_UI_VERSION_RES): windows-installer/version.rc.in common/mercury_version.h
+	$(call win_version_res,mercury-ui.exe,Mercury HF modem user interface,$@)
+
+fyne-ui-windows: libmercury_core_w64.a $(WIN_UI_VERSION_RES)
 	$(MAKE) fyne-ui-windows-link OS=Windows_NT CC="$(MINGW_CC)"
 
 # Detect optional libraries with the compiler that built the Windows core.
@@ -1373,6 +1410,7 @@ clean:
 	rm -rf mercury-[0-9]*
 	rm -f $(WINDOWS_INSTALLER_DIR)/$(FYNE_UI_BIN)
 	rm -f $(FYNE_UI_DIR)/engine/mercury_bridge.o $(FYNE_UI_DIR)/engine/mercury_bridge_w64.o
+	rm -f $(WIN_UI_VERSION_RES)
 	rm -f $(FYNE_UI_DIR)/engine/mercury_bridge.d $(FYNE_UI_DIR)/engine/mercury_bridge_w64.d
 	rm -f mercury-ui $(FYNE_UI_DIR)/mercury-ui $(FYNE_UI_DIR)/mercury-fyne-ui
 	rm -f $(MACOS_DMG) $(FYNE_UI_DIR)/$(MACOS_DMG)
@@ -1383,6 +1421,7 @@ clean:
 	@# it itself on success, and clears it before starting so a leftover from a
 	@# failed run can never be staged as if it were fresh.
 	rm -rf $(FYNE_UI_DIR)/$(MACOS_APP_NAME).app $(FYNE_UI_DIR)/dmg-stage
+	rm -rf AppDir Mercury-*.AppImage Mercury-*.AppImage.zsync
 	$(MAKE) -C modem clean
 	@# The top-level rule builds these, so the modem sub-make's clean misses
 	@# modem/mfsk/ (and the same paths hold mingw objects after a w64 build).

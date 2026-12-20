@@ -50,7 +50,7 @@ GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo
 
 BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibility=hidden \
                -DGIT_HASH=\"$(GIT_HASH)\" \
-               -I$(SOLO_DIR)/core \
+               -I$(SOLO_DIR)/engine \
                -I$(ROOT) \
                -I$(ROOT)/modem/freedv \
                -I$(ROOT)/modem/mfsk \
@@ -147,6 +147,11 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/datalink_arq/arq_crypto.c \
 	$(ROOT)/datalink_arq/carousel.c \
 	$(ROOT)/datalink_arq/rs_erasure.c \
+	$(ROOT)/datalink_arq/car_comp.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7Enc.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7Dec.c \
+	$(ROOT)/audioio/audio_fallback.c \
 	$(ROOT)/datalink_broadcast/broadcast.c \
 	$(ROOT)/datalink_broadcast/kiss.c \
 	$(ROOT)/datalink_broadcast/bcast_file.c \
@@ -229,7 +234,7 @@ else
 endif
 
 check-solo-headers:
-	@test -f "$(SOLO_DIR)/core/solo/phy_plugin.h" || { \
+	@test -f "$(SOLO_DIR)/engine/solo/phy_plugin.h" || { \
 		echo "ERROR: Solo headers not found at SOLO_DIR=$(SOLO_DIR)"; \
 		echo "Pass SOLO_DIR=/path/to/solo"; \
 		exit 1; \
@@ -288,7 +293,7 @@ TEST_UNLOAD := $(BUILD_DIR)/test_unload
 
 $(TEST_UNLOAD): test_unload.c
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/core -o $@ $< $(DL_LIBS)
+	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/engine -o $@ $< $(DL_LIBS)
 
 # The plugin's events, as Solo reads them (test_events.c).
 TEST_EVENTS := $(BUILD_DIR)/test_events

@@ -62,7 +62,8 @@ output_device =
 capture_channel = left
 
 ; Sound system / IO API: auto, alsa, pulse, dsound, wasapi, oss, coreaudio, aaudio, hl2, shm, null, fifo
-; (default: auto — alsa on Linux, dsound on Windows)
+; (default: auto — tries alsa, pulse, then oss when built with OSSv4 on Linux;
+;  wasapi then dsound on Windows)
 ; hl2 is a Hermes-Lite 2 on the network, as radio and sound card: input_device
 ; is "auto" (the first that answers a broadcast) or its address; see [hl2]
 ; below and docs/HERMES-LITE-2.md.
@@ -103,7 +104,21 @@ log_utc = false
 ; twice this on disk.  Output redirected from the console (mercury > file) is
 ; not capped.  A scanning host (BPQ32) toggles LISTEN every ~11 s,
 ; which at verbose = true is 60 000+ lines a day.
+; With log_daily on, this caps each file, not the total: up to log_keep_days
+; days, each up to 99 files of this size (no limit if log_keep_days = 0).
 log_max_mb = 20
+
+; A log file per UTC day (default: false).  The first line after 0000Z moves
+; the file to the name of the day it holds (mercury_engine.log to
+; mercury_engine-2026-12-13.log) and starts a new one, so one day's log can be
+; sent on its own.  Timestamps are then in UTC, whatever log_utc says.  A day
+; past log_max_mb goes on in mercury_engine-2026-12-13.2.log and so on:
+; log_max_mb then caps each file, not the total.
+log_daily = false
+
+; With log_daily, how many finished days to keep (default: 30; 0: all).  The
+; files of older days are deleted.
+log_keep_days = 30
 
 ; FreeDV modem verbosity level, 0 to 3 (default: 0)
 freedv_verbosity = 0
@@ -313,6 +328,16 @@ call_max_s = 300
 ; changes: its floor is the 500 Hz MFSK.
 call_mfsk500 = true
 
+; For a station that mostly calls gateways that scan (default: false).  A
+; gateway hears a CALL only if it starts while the gateway is on that
+; frequency, and the normal CALLs are 12 to 65 s apart.  Set true to call on
+; DATAC16 every 9 to 13 s, with every 8th CALL on the MFSK floor for weak
+; paths, and none on the 500 Hz MFSK from a wider station whatever
+; call_mfsk500 says.  A call to a weak station can take longer to connect, so
+; leave it false if you mostly call stations that stay on one frequency.  See
+; "Calling a scanning gateway" in docs/TNC.md.
+call_scanning = false
+
 ; Answer CALLs from 500 Hz (BW500) stations (default: true).  Set false to
 ; refuse narrowband sessions you are called for: for wide stations in the US
 ; ACDS segments, where wideband stations must operate and narrowband ones can
@@ -333,6 +358,19 @@ answer_bw500 = true
 ; station never asks for it; it still sends it to a peer that does, so the
 ; two ends need not agree.  docs/MODES.md.
 rung7 = false
+
+; On a link that holds steady (white noise, not fading), climb sooner as a
+; receiver (default: false): off the slowest MFSK rung to the 2 kHz one from
+; an SNR of -8.5 dB as read, and from MFSK to PSK3 3 dB under its threshold.
+; Steady is read from how an MFSK frame's SNR moves within it and from frame
+; to frame.  Receiver only: the peer need not have it.
+steady_climb = false
+
+; A receiver that hears the peer's control only on MFSK keeps an MFSK rung
+; above the floor (MFSK2K) once it delivers, rather than asking for the
+; floor after each probe (default: false).  The sender's control then comes
+; on that rung.  Receiver only: the peer need not have it.
+deaf_mfsk_keep = false
 
 ; Transmit MFSK only (default: false).  For radios that can only transmit FSK
 ; (not PSK/QAM) — the QRP Labs QDX, QRPguys AFSK III and similar — which can
@@ -358,6 +396,18 @@ mfsk_tx_only = false
 ; floor).  The cost is throughput: in the simulator, about 0-6 % on fast
 ; channels and 13-30 % on slow ones and at BW500.
 max_keydown_s = 0
+
+; The station ID (#754, docs/STATION-ID.md): a short frame with this
+; station's callsign in plain ASCII (DATAC16, 3.7 s), sent alone and only
+; when there is no session: once before each call this station places, and
+; once after each session, when it has fully ended.  Never over a signal.
+;   disabled   never; a host's CWID ON changes nothing
+;   allow      the host decides: on after CWID ON, off after CWID OFF, off
+;              until it says (default).  Pat sends CWID ON at every start.
+;   always_on  always, whatever the host says
+; A callsign of 14 or 15 characters does not fit the frame: no ID is sent
+; and the log says so.  It does not cover a session longer than 10 minutes.
+station_id = allow
 
 [channel]
 ; Channel-busy (occupancy) detector.  Mercury classifies the HF channel as
@@ -395,18 +445,26 @@ busy_detect = false
 ; tracked noise floor, required to call the channel BUSY (default 10, range
 ; 3..40).  Lower = more sensitive.  The floor follows the quieter bands, so a
 ; signal has to cover most of the passband before it is absorbed into it.
+; A host can change it while running with BUSYTHRESHOLD <dB>.
 busy_threshold_db = 10
 
 ; Release hysteresis in dB: the channel is only declared CLEAR once the peak
-; falls below (busy_threshold_db - this) (default 3, range 0..20).
+; falls below (busy_threshold_db - this) (default 3, range 0..20).  Keep
+; busy_threshold_db - this at 6 or more: on plain noise the loudest band sits
+; about 4 dB over the floor, so a lower release level may never be reached and
+; BUSY never clears (Mercury warns at start; noisier channels need more).  A
+; host can change it while running with BUSYHYSTERESIS <dB>, which refuses a
+; value under that floor.
 busy_hysteresis_db = 3
 
 ; Milliseconds the peak must stay above threshold before asserting BUSY
-; (debounce against transients; default 300, range 0..5000).
+; (debounce against transients; default 300, range 0..5000).  A host can change
+; it while running with BUSYDEBOUNCE <ms>.
 busy_on_debounce_ms = 300
 
 ; Milliseconds the peak must stay below the release level before declaring CLEAR
-; (hang time; default 1500, range 0..10000).
+; (hang time; default 1500, range 0..10000).  A host can change it while
+; running with BUSYHANG <ms>.
 busy_hang_ms = 1500
 
 ; Take a new noise floor at each scan hop (default false).  Mercury is not
@@ -538,6 +596,22 @@ channels = 1
 ; measured, frames only the extra receiver decodes give their data but are
 ; not answered.
 delay_ms = 300
+
+[compression]
+; Payload compression (PPMd7), as VARA's: the calling station decides, for
+; both directions of the session.
+;
+;   host   (default) the COMPRESSION command of the program connected to
+;          Mercury decides for the calls it makes: OFF, or TEXT / FILES (ON).
+;          Before any command it is on, as VARA's.  A call we answer follows
+;          the station that called.
+;   off    never compress, whatever the program or the peer asks.
+;
+; The payload arrives the same either way.  A block that does not shrink goes
+; as it came, so data already compressed (Winlink, images) costs one byte a
+; block.  An encrypted session is compressed too, before it is encrypted.  One
+; with a Mercury 1.9.28 or older never is.  A compressing session uses 8 MB of memory.
+mode = host
 
 [crypto]
 ; Encryption of ARQ sessions (Noise_KK_25519_ChaChaPoly_SHA256).

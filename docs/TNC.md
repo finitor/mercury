@@ -66,7 +66,7 @@ its own responses always end in CR alone.
 Command names are matched as **whole words**: `ABORTX` is not `ABORT`, and
 `MONITORING` is not `MONITOR`.  Extra words where a command takes none, or a
 word after its last argument, are `WRONG` (`ABORT SESSION`, `DISCONNECT
-NOW`, `MONITOR ON junk`); the no-ops `COMPRESSION`, `IGNOREKISSDCD` and
+NOW`, `MONITOR ON junk`); `COMPRESSION` and the no-ops `IGNOREKISSDCD` and
 `GATEWAY` take whatever follows without checking it.
 
 ---
@@ -85,7 +85,10 @@ MYCALL <callsign> [<secondary1> <secondary2> ...]\r
 
 **Response:** `OK\r` on success, `WRONG\r` on error.  After `OK`, an
 asynchronous `REGISTERED <callsign>\r` notification confirms the callsign is
-recognised (VARA compatibility).
+recognised (VARA compatibility).  Both are sent once the callsigns are in
+effect, so whatever the host asks next (`CWID\r`, for example) is answered for
+them.  If Mercury is too busy to apply them within 1 s, it answers anyway and
+logs a warning.
 
 The first token is the **primary callsign**, used as the
 source address for outgoing `CALL` and `ACCEPT` frames.  Any additional
@@ -231,17 +234,38 @@ station.
 
 ### COMPRESSION
 
-No-op for VARA client compatibility.
+Compress the payload of the sessions this station calls, as VARA's command.
 
 ```
-COMPRESSION ON\r
 COMPRESSION OFF\r
+COMPRESSION TEXT\r
+COMPRESSION FILES\r
 ```
 
-**Response:** `OK\r` (always).
+**Response:** `OK\r`.
 
-Mercury does not use compression; this command exists so VARA-compatible
-clients can connect without errors.
+| Command | Calls this station makes |
+|---|---|
+| none sent | compressed |
+| `COMPRESSION OFF` | not compressed |
+| `COMPRESSION TEXT`, `COMPRESSION ON` | compressed |
+| `COMPRESSION FILES` | compressed, the same way: one coder serves both |
+
+- The **calling** station decides, for both directions of the session.  A
+  call this station answers follows its caller, whatever the program here
+  sent.
+- It counts from the next `CONNECT`, and lasts while the program stays
+  connected to the control port: the next one starts at the default.
+- Nothing changes for the program: it writes and reads the same bytes, and
+  `BUFFER` counts the bytes it wrote.  Data that does not shrink is sent as
+  it came, at a cost of one byte a block.  A program that compresses its own
+  data (Winlink's B2F) can send `OFF`, as Pat does.
+- It works with encryption: the data is compressed, then encrypted.
+- A session is never compressed if the other station is Mercury 1.9.28 or
+  older, or if either station has `[compression] mode =
+  off` in its ini.
+- Any other argument (BPQ32 sends `COMPRESSION 1`) is answered `OK` and
+  changes nothing.
 
 ---
 
@@ -324,20 +348,39 @@ backlog to be sent.
 
 ### CWID
 
-Accepted so a host's start-up does not fail.  Mercury sends no CW ID and no
-periodic ID.  A `CALL` or `CQ` frame carries the sending station's callsign;
-other frames do not (an `ACCEPT` carries only CRC16s of the callsigns, data
-and `DISCONNECT` frames only the session id).  Identifying the station as
-your licence requires is up to the operator or the host program.
+Turns the station ID on or off ([STATION-ID.md](STATION-ID.md)).  Not a CW ID:
+a short frame with the callsign in plain ASCII, sent alone and only when the
+station has no session, once before each call it places and once after each
+session.  `CWID ON` and `CWID OFF` act only with `[arq] station_id = allow`,
+the default; with `disabled` no ID is ever sent, with `always_on` it always is.
+`CWID ON` is the client's that sent it: when that client leaves, or another
+client or the program's own host takes the TNC, the ID is off again until
+the new one sends `CWID ON`, as `ENCRYPT OFF` is.  Pat sends `CWID ON` at
+every start.
 
 ```
 CWID ON\r
 CWID OFF\r
+CWID\r
 ```
 
-**Response:** `OK\r` for `ON` or `OFF`, in either case, `WRONG\r` otherwise.
-`CWID ON` logs an info line that no CW ID is sent.  Pat sends `CWID ON` at
-every start.
+**Response:** `OK\r` for `ON` or `OFF`, in either case, whatever the setting,
+so a host's start-up does not change.  `WRONG\r` for any other argument.
+
+A bare `CWID` asks whether Mercury will send the ID, and is answered `CWID ON\r`
+or `CWID OFF\r`, from the setting, the host's last `CWID ON|OFF` and `MYCALL`:
+a callsign of 14 or 15 characters does not fit the ID, so it is `CWID OFF`.  A
+host that identifies on its own should stop only on `CWID ON`; Mercury up to
+1.9.25 answers a bare `CWID` with `WRONG\r`.
+
+With the ID on, a `CONNECT` waits for it: Mercury holds the call until its ID
+has gone (5 s of a quiet channel, then 3.7 s on the air), and a `CONNECT`
+during a session's teardown or a callee's linger waits for that to end first.
+The host's connect timeout covers both.  After a session the host is held
+with `PENDING` until the ID is out, then `CANCELPENDING`.
+
+What the ID covers, and what it does not, is in [STATION-ID.md](STATION-ID.md).
+It does not cover a session longer than 10 minutes.
 
 ---
 
@@ -694,6 +737,13 @@ However many CALLs `RETRIES` allows, no new one is keyed after
 `arq:call_max_s` seconds of calling (default 300; 0 = no cap).  `RETRIES 20`
 alone is about 8 minutes on the frequency.
 
+With `arq:call_scanning = true` a call may make at least 16 CALLs, whatever
+smaller `RETRIES` says, unless it ends earlier, as when `call_max_s`
+expires.  `RETRIES/2` does not apply then: every 8th CALL is on the MFSK
+floor and the others on DATAC16, or all on the floor, each with its full
+interval, from a station with `mfsk_tx_only`.  See
+[Calling a scanning gateway](#calling-a-scanning-gateway).
+
 A call to a station Mercury has just heard taking another caller waits
 instead of calling over that session.  The proof is a connect frame not
 for us: the station's own ACCEPT or CALL, an ACCEPT to it, or another
@@ -911,8 +961,110 @@ bare query answers `BUSYDETECT ON\r` or `BUSYDETECT OFF\r`.
 
 Switched off while it reports the channel busy, the detector sends
 `BUSY OFF\r` first, so the host is not left holding a BUSY.  Switched on again,
-it measures a new noise floor.  The thresholds stay the ones the ini set.  See
-[BUSY ON / BUSY OFF](#busy-on--busy-off).
+it measures a new noise floor.  The threshold, the hysteresis and the hang
+time and the debounce can be changed with [`BUSYTHRESHOLD`](#busythreshold),
+[`BUSYHYSTERESIS`](#busyhysteresis), [`BUSYHANG`](#busyhang) and
+[`BUSYDEBOUNCE`](#busydebounce).  See [BUSY ON / BUSY OFF](#busy-on--busy-off).
+
+---
+
+### BUSYTHRESHOLD
+
+Set the busy detector's threshold while Mercury runs: how far, in whole dB,
+the passband peak must rise above the noise floor before the channel reads
+busy.  It starts as `busy_threshold_db` in `mercury.ini` sets it (10 by
+default); the command does not save the change.
+
+```
+BUSYTHRESHOLD 14\r
+BUSYTHRESHOLD\r
+```
+
+**Response:** `OK\r` on success.  `WRONG\r` for anything but a whole number
+from 3 to 40, the ini's range, or for a threshold that would leave the release
+level under 6 dB (see below); the threshold then stays as it was.  The bare
+query answers `BUSYTHRESHOLD <dB>\r`.
+
+The new threshold applies from the detector's next look at the channel, with
+no restart and no new noise floor.  It can be set whether the detector is on
+or off.
+
+**The release level.**  A busy channel clears when the peak falls under the
+threshold less the hysteresis, over the noise floor.  That level must stay
+above the noise's own spread: on plain noise the loudest band already sits
+about 4 dB over the floor, so a release level near or under it is hardly ever
+reached and `BUSY OFF` never comes.  `BUSYTHRESHOLD` and `BUSYHYSTERESIS`
+therefore refuse a value that would leave the threshold less the hysteresis
+under 6 dB, checked against the other setting's current value.  So the order
+matters: to lower both, send `BUSYHYSTERESIS` first; to raise both, send
+`BUSYTHRESHOLD` first.  From the defaults (10 and 3), `BUSYTHRESHOLD 8` is
+refused, while `BUSYHYSTERESIS 2` and then `BUSYTHRESHOLD 8` are accepted.
+6 dB is a floor, not a recommendation: a noisier channel needs more, and the
+defaults leave 7.  `mercury.ini` can still set a pair under the floor; Mercury
+then warns at start.
+
+---
+
+### BUSYHYSTERESIS
+
+Set how far, in whole dB, the passband peak must fall under the threshold
+before a busy channel can clear.  It starts as `busy_hysteresis_db` in
+`mercury.ini` sets it (3 by default); the command does not save the change.
+
+```
+BUSYHYSTERESIS 4\r
+BUSYHYSTERESIS\r
+```
+
+**Response:** `OK\r` on success.  `WRONG\r` for anything but a whole number
+from 0 to 20, the ini's range, or for a hysteresis that would leave the
+threshold less the hysteresis under 6 dB; the hysteresis then stays as it
+was.  With the default threshold of 10, the most it takes is 4.  The bare
+query answers `BUSYHYSTERESIS <dB>\r`.  As with `BUSYTHRESHOLD`, it applies
+from the detector's next look at the channel; see
+[the release level](#busythreshold) there for the order to send the two in.
+
+---
+
+### BUSYDEBOUNCE
+
+Set how long, in milliseconds, the peak must stay over the threshold before
+the channel reads busy.  It starts as `busy_on_debounce_ms` in `mercury.ini`
+sets it (300 by default); the command does not save the change.
+
+```
+BUSYDEBOUNCE 500\r
+BUSYDEBOUNCE\r
+```
+
+**Response:** `OK\r` on success.  `WRONG\r` for anything but a whole number
+from 0 to 5000, the ini's range; the debounce then stays as it was.  The bare
+query answers `BUSYDEBOUNCE <ms>\r`.  As with `BUSYTHRESHOLD`, it applies from
+the detector's next look at the channel.
+
+---
+
+### BUSYHANG
+
+Set how long, in milliseconds, the peak must stay under the release level
+before a busy channel reads clear.  It starts as `busy_hang_ms` in
+`mercury.ini` sets it (1500 by default); the command does not save the change.
+
+```
+BUSYHANG 3000\r
+BUSYHANG\r
+```
+
+**Response:** `OK\r` on success.  `WRONG\r` for anything but a whole number
+from 0 to 10000, the ini's range; the hang time then stays as it was.  The bare
+query answers `BUSYHANG <ms>\r`.  As with `BUSYTHRESHOLD`, it applies from the
+detector's next look at the channel.
+
+A longer hang needs a higher release level.  The peak must stay under the
+release level for the whole hang, and on plain noise that gets harder the
+longer the hang: in simulation, a 6 dB release level cleared within seconds at
+the default 1500 ms but sometimes not at all at 10000 ms, while about 9 dB
+cleared promptly at every hang.  Raise `BUSYTHRESHOLD` with a long hang.
 
 ---
 
@@ -1430,6 +1582,11 @@ traffic, so read the line together with the caller's log.
 
 #### Calling a scanning gateway
 
+**A station that mostly calls gateways that scan (Winlink RMS Trimode, BPQ32
+with a scan list) should set `call_scanning = true` in the `[arq]` section
+of `mercury.ini`** (#807).  The rest of this section says why, and what
+`call_mfsk500 = false`, the milder setting, does.
+
 A gateway that scans visits each of its frequencies for a few seconds in
 turn: 4 s on an RMS Trimode, 10 to 17 s on BPQ32 scan lists seen on air.
 It stops on a frequency when Mercury sends it `PENDING`, which happens about
@@ -1469,12 +1626,47 @@ simulator, calling a station that listens on one frequency (40 seeds), every
 call at -14 to -16 dB connected with it on and none with it off, and under
 fading at -13 dB 39 of 40 against 15.  That is why it stays on by default.
 
-**A station that mostly calls scanning gateways (Winlink RMS Trimode, BPQ32
-with a scan list) should set `call_mfsk500 = false` in the `[arq]` section
-of `mercury.ini`.**  Leave it on for one that calls stations listening on
+Leave `call_mfsk500` on for one that calls stations listening on
 one frequency over weak paths, or that transmits MFSK only
 (`mfsk_tx_only`).  It changes nothing at BW500, where the 500 Hz MFSK is
 the floor, nor for the station called.
+
+Neither setting of `call_mfsk500` brings the CALLs closer together: after the
+second they are 28 s apart or more, since a callee may answer a repeat on the
+MFSK floor and the caller waits that out.  A gateway on a 3 x 8 s scan (#807)
+can miss all 5 CALLs of a call.  With **`arq:call_scanning = true`**:
+
+- CALLs go on DATAC16 5 and 7 s in turn after the last one ends, 9 to 13 s
+  from start to start, so that they do not keep step with the scan.  An
+  ACCEPT that a decoder catches arriving still holds the next CALL.
+- Every 8th is on the MFSK floor, with the full wait before and after it: a
+  path too weak for DATAC16 connects there.  A station wider than 500 Hz
+  sends none on the 500 Hz MFSK, whatever `call_mfsk500` says.  A station
+  with `mfsk_tx_only` sends every CALL on its MFSK floor, with the full wait.
+- A call may make at least 16 CALLs, whatever smaller `RETRIES` the host
+  sent, unless it ends earlier: answered, stopped by the host, or at
+  `call_max_s`, after which no new CALL is keyed.  Unanswered, with the
+  default 300 s, all 16 go out: 4 to 5 minutes at BW2300, 5.5 to 6 at BW500
+  with the last CALL's wait.  A station with `mfsk_tx_only` reaches the cap
+  first, after 8 CALLs at BW2300 and 5 at BW500.
+- `RETRIES/2` no longer sets how many CALLs go on DATAC16 first.  A larger
+  `RETRIES` and `CALLINT` apply as always.
+
+Against a real modem behind that 3 x 8 s scan, clean audio, 9 phases of it
+and the default `RETRIES`:
+
+| | connected | slowest |
+|---|---|---|
+| default | 7 of 9 | 67 s |
+| `call_scanning = true` | 9 of 9 | 47 s |
+
+The cost is on weak paths.  In the simulator, with a callee that does not
+scan, a call at -9 to -13 dB connects on the floor CALL at 108 s instead of
+68 s; at -14 and -16 dB, where only the 500 Hz MFSK reaches, none of 40 does,
+where all do without it; and under fading at -13 dB 19 of 40, against 37.  It
+also transmits more: about 40% of the time while it calls on DATAC16.  Leave
+it off if you mostly call stations that listen on one frequency.  The
+station called needs nothing.
 
 ### DISCONNECTED
 
@@ -1503,6 +1695,17 @@ the true count.  BPQ32 closes a Winlink session after about 130 s with neither,
 even when an upload is only stalled, and a receiving station has nothing of
 its own to report (#392).  Treat a `BUFFER 1` immediately followed by `BUFFER 0`
 as no change.
+
+### IDSENT
+
+`IDSENT <call>`: this station's ID has gone out (its transmission has ended).
+Only to a host whose last `CWID` was `ON`, so a host that never asked for the
+ID gets no line it does not know.
+
+### IDHEARD
+
+`IDHEARD <call> <snr>`: another station's ID was decoded, in or out of a
+session; `<snr>` in whole dB.  Only to a host whose last `CWID` was `ON`.
 
 ### IAMALIVE
 

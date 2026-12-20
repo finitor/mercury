@@ -56,6 +56,10 @@
 #define CFG_KEY_LOG_MAX_MB          "main:log_max_mb"
 #define CFG_LOG_MAX_MB_DEFAULT      20
 #define CFG_LOG_MAX_MB_MAX          100000
+#define CFG_KEY_LOG_DAILY           "main:log_daily"
+#define CFG_KEY_LOG_KEEP_DAYS       "main:log_keep_days"
+#define CFG_LOG_KEEP_DAYS_DEFAULT   30
+#define CFG_LOG_KEEP_DAYS_MAX       100000
 #define CFG_KEY_FREEDV_VERBOSITY    "main:freedv_verbosity"
 #define CFG_KEY_HAMLIB_LOG_LEVEL    "main:hamlib_log_level"
 #define CFG_KEY_RADIO_SERIAL_SPEED  "main:radio_serial_speed"
@@ -86,12 +90,38 @@
 #define CFG_KEY_ARQ_SILENCE_FALLBACK_S        "arq:silence_fallback_s"
 #define CFG_KEY_ARQ_CALL_MAX_S                "arq:call_max_s"
 #define CFG_KEY_ARQ_CALL_MFSK500              "arq:call_mfsk500"
+#define CFG_KEY_ARQ_CALL_SCANNING             "arq:call_scanning"
 #define CFG_KEY_ARQ_ANSWER_BW500              "arq:answer_bw500"
 #define CFG_KEY_ARQ_RUNG7                     "arq:rung7"
+#define CFG_KEY_ARQ_STEADY_CLIMB              "arq:steady_climb"
+#define CFG_KEY_ARQ_DEAF_MFSK_KEEP            "arq:deaf_mfsk_keep"
 #define CFG_KEY_ARQ_MFSK_TX_ONLY              "arq:mfsk_tx_only"
 #define CFG_KEY_ARQ_MAX_KEYDOWN_S             "arq:max_keydown_s"
+#define CFG_KEY_ARQ_STATION_ID                "arq:station_id"
 #define CFG_KEY_BUSY_DETECT                   "channel:busy_detect"
 #define CFG_KEY_BUSY_THRESHOLD_DB             "channel:busy_threshold_db"
+/* The busy detector's ranges, whole units: the ini's and those of the
+ * commands that set them while running (BUSYTHRESHOLD, BUSYHYSTERESIS,
+ * BUSYDEBOUNCE, BUSYHANG). */
+#define CFG_BUSY_THRESHOLD_DB_MIN             3
+#define CFG_BUSY_THRESHOLD_DB_MAX             40
+#define CFG_BUSY_HYSTERESIS_DB_MIN            0
+#define CFG_BUSY_HYSTERESIS_DB_MAX            20
+#define CFG_BUSY_ON_DEBOUNCE_MS_MIN           0
+#define CFG_BUSY_ON_DEBOUNCE_MS_MAX           5000
+#define CFG_BUSY_HANG_MS_MIN                  0
+#define CFG_BUSY_HANG_MS_MAX                  10000
+/* BUSY clears when the passband peak falls under the floor plus the release
+ * level, busy_threshold_db less busy_hysteresis_db.  On plain noise the
+ * loudest band already sits about 4 dB over the floor, so a release level
+ * under 6 dB may never be reached and BUSY never clears; noisier channels
+ * need more.  BUSYTHRESHOLD and BUSYHYSTERESIS refuse a pair under this
+ * floor; the ini keeps one, with a warning. */
+#define CFG_BUSY_RELEASE_DB_MIN               6
+static inline bool cfg_busy_release_ok(long threshold_db, long hysteresis_db)
+{
+    return threshold_db - hysteresis_db >= CFG_BUSY_RELEASE_DB_MIN;
+}
 #define CFG_KEY_BUSY_HYSTERESIS_DB            "channel:busy_hysteresis_db"
 #define CFG_KEY_BUSY_ON_DEBOUNCE_MS           "channel:busy_on_debounce_ms"
 #define CFG_KEY_BUSY_HANG_MS                  "channel:busy_hang_ms"
@@ -129,6 +159,7 @@
  * amateur rules forbid encryption in many places.  The paths are the ones the
  * HERMES installer writes; they are config keys, not constants, so a station
  * can run as a normal user or on a system where /etc/mercury does not exist. */
+#define CFG_KEY_COMPRESSION_MODE              "compression:mode"
 #define CFG_KEY_CRYPTO_MODE                   "crypto:mode"
 #define CFG_KEY_CRYPTO_KEY_FILE               "crypto:key_file"
 #define CFG_KEY_CRYPTO_PEERS_DIR              "crypto:peers_dir"
@@ -145,6 +176,7 @@ typedef struct {
     bool     tls_enabled;           /* false = ws, true = wss */
     char     tls_cert[512];         /* PEM certificate chain, wss only */
     char     tls_key[512];          /* PEM private key, wss only */
+    char     compression_mode[16];  /* "host" | "off" (#506) */
     char     crypto_mode[16];       /* "off" | "optional" | "required" */
     char     crypto_key_file[512];
     char     crypto_peers_dir[512];
@@ -168,6 +200,8 @@ typedef struct {
     bool     trace;                 /* TRACE log level: raw decoded frame bytes */
     bool     log_utc;               /* text log timestamps in UTC (default: local) */
     int      log_max_mb;            /* log file cap: past it, moved to <file>.1 (0: none) */
+    bool     log_daily;             /* a log file per UTC day; stamps in UTC (default: off) */
+    int      log_keep_days;         /* finished days' files kept with log_daily (0: all) */
     int      freedv_verbosity;      /* 0..3 */
     int      disconnect_drain_timeout_s;/* ARQ: absolute cap (s) on how long an
                                     * app DISCONNECT stays deferred while
@@ -188,17 +222,33 @@ typedef struct {
                                          * on the 500 Hz MFSK (27 s frames).
                                          * Default true; false suits calling
                                          * scanning gateways.                */
+    bool     call_scanning;             /* ARQ: repeat CALLs quickly, for
+                                         * gateways that scan (#807).
+                                         * Default false.                    */
     bool     answer_bw500;              /* ARQ: answer CALLs that advertise
                                          * 500 Hz.  Default true; false for
                                          * stations in the US ACDS segments. */
     bool     rung7;                     /* ARQ: ask for rung 7 (64-QAM) when
                                          * receiving.  Default false; a peer
                                          * that asks is still sent it.       */
+    bool     steady_climb;              /* ARQ: on a steady link, climb sooner
+                                         * (floor to MFSK2K from -8.5 dB as
+                                         * read, MFSK to PSK3 within the
+                                         * whole gate).
+                                         * Default false.                    */
+    bool     deaf_mfsk_keep;            /* ARQ: a receiver that hears the
+                                         * peer's control only on MFSK keeps
+                                         * an MFSK rung above the floor that
+                                         * delivers.  Default false.         */
     bool     mfsk_tx_only;              /* ARQ: transmit MFSK only (FSK-only
                                          * radios).  Default false.          */
     int      max_keydown_s;             /* ARQ: longest carousel round asked
                                          * for or sent, in s.  0 (default):
                                          * the protocol's 30 s; else 5..30.  */
+    char     station_id[16];            /* ARQ: the station ID (#754),
+                                         * "disabled", "allow" (default: the
+                                         * host's CWID ON/OFF decides) or
+                                         * "always_on".                      */
     float    tx_gain_db;            /* Linear-equivalent gain on the modulator
                                     * TX samples, in dB. 0.0 = no change.
                                     * Range -20.0 .. +20.0 (clamped). */

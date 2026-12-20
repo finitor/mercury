@@ -47,6 +47,7 @@
 #include "rx_blanker.h"
 #include "tx_pacing.h"
 #include "gw_beacon.h"
+#include "station_id.h"
 #include "radio_io.h"
 #include "freedv_api.h"
 #include "modem_freedv.h"
@@ -696,6 +697,29 @@ void modem_set_busy_cfg(float threshold_db, float hysteresis_db,
     g_busy_cfg.hang_ms        = hang_ms;
     pthread_mutex_unlock(&g_busy_cfg_lock);
 }
+
+/* One busy setting while running.  The RX worker copies g_busy_cfg at each
+ * classification, so a new value applies from the next one: no restart, and
+ * no new noise floor. */
+#define BUSY_CFG_FIELD(type, field, set, get)              \
+    void set(type v)                                       \
+    {                                                      \
+        pthread_mutex_lock(&g_busy_cfg_lock);              \
+        g_busy_cfg.field = v;                              \
+        pthread_mutex_unlock(&g_busy_cfg_lock);            \
+    }                                                      \
+    type get(void)                                         \
+    {                                                      \
+        pthread_mutex_lock(&g_busy_cfg_lock);              \
+        type v = g_busy_cfg.field;                         \
+        pthread_mutex_unlock(&g_busy_cfg_lock);            \
+        return v;                                          \
+    }
+BUSY_CFG_FIELD(float,    threshold_db,  modem_set_busy_threshold_db,  modem_get_busy_threshold_db)
+BUSY_CFG_FIELD(float,    hysteresis_db, modem_set_busy_hysteresis_db, modem_get_busy_hysteresis_db)
+BUSY_CFG_FIELD(uint32_t, on_debounce_ms, modem_set_busy_on_debounce_ms, modem_get_busy_on_debounce_ms)
+BUSY_CFG_FIELD(uint32_t, hang_ms,       modem_set_busy_hang_ms,       modem_get_busy_hang_ms)
+#undef BUSY_CFG_FIELD
 
 bool modem_channel_busy(void)
 {
@@ -2714,7 +2738,8 @@ static void process_received_frame(const uint8_t *data,
                                    float snr_est,
                                    int mode,
                                    bool seeded,
-                                   uint32_t age_ms)
+                                   uint32_t age_ms,
+                                   float fade_db)
 {
     size_t payload_nbytes;
     int frame_type;
@@ -2733,7 +2758,7 @@ static void process_received_frame(const uint8_t *data,
     {
         if (arq_policy_ready)
             arq_handle_carousel_frame(data, payload_nbytes, mode,
-                                      ARQ_MODE_IS_CONTROL(mode), snr_est, age_ms);
+                                      ARQ_MODE_IS_CONTROL(mode), snr_est, age_ms, fade_db);
         return;
     }
 
@@ -2769,11 +2794,18 @@ static void process_received_frame(const uint8_t *data,
         break;
     }
     case PACKET_TYPE_STATION:
+    {
         /* Whatever the decoder and its size: a beacon describes itself, and
          * the ones on DATAC16 and MFSK are heard by the control decoder and
          * the call listeners, at any listen mode. */
         broadcast_rx_frame((const uint8_t *)data, payload_nbytes, mode, snr_est);
+        /* Another station's ID (#754): IDHEARD to a host that asked. */
+        char id_call[STATION_ID_CALL_MAX + 1];
+        if (frame_header_extension(data[0]) == STATION_ID_LAYOUT &&
+            station_id_parse((const uint8_t *)data, payload_nbytes, id_call) == 0)
+            arq_station_id_heard(id_call, snr_est);
         break;
+    }
     default:
         HLOGW("modem-rx", "Unknown frame type received");
         break;
@@ -3392,6 +3424,7 @@ static void rx_decoder_consume_chunk(rx_decoder_state_t *state,
         nbytes_out = (size_t)be->rawdata_rx(ctx, state->bytes_out, state->demod_in);
         /* The mode the frame came on: the control codec decodes two. */
         int fmode = nbytes_out > 0 && be->rx_mode ? be->rx_mode(ctx) : state->mode;
+        float fade_db = nbytes_out > 0 && be->rx_fade_db ? be->rx_fade_db(ctx) : 0.0f;
         /* The main radio's frames set the link's telemetry; an extra
          * receiver's decoders, like the monitors, only deliver frames. */
         bool main_path = !monitor && state->branch == 0;
@@ -3530,7 +3563,8 @@ static void rx_decoder_consume_chunk(rx_decoder_state_t *state,
                                        snr_est,
                                        fmode,
                                        seeded,
-                                       age_ms);
+                                       age_ms,
+                                       fade_db);
         }
 next_step:
 
@@ -3711,10 +3745,18 @@ void *tx_thread(void *g_modem)
             else if (read_action_frames(modem, &action, arq_policy_ready,
                                         &data, &data_size, &a_frames) == 0)
             {
-                if (send_modulated_data_with_cq_status(modem, data, a_frames) == 0)
+                /* The ARQ's own station ID (#754): it waits for the end of its
+                 * keydown, to place a call held behind it. */
+                bool station_id = action.type == ARQ_ACTION_TX_CONTROL && a_frames == 1 &&
+                                  frame_header_packet_type(data[0]) == PACKET_TYPE_STATION &&
+                                  frame_header_extension(data[0]) == STATION_ID_LAYOUT;
+                int rc = send_modulated_data_with_cq_status(modem, data, a_frames);
+                if (rc == 0)
                     sent_from_action = true;
                 else
                     HLOGW("modem-tx", "Failed to send queued TX action");
+                if (station_id)
+                    arq_notify_station_id_sent(rc == 0);
             }
         }
 
