@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include "arq.h"
+#include "arq_fsm.h"
 #include "arq_protocol.h"
 #include "cfg_utils.h"
 #include "freedv_api.h"
@@ -37,6 +38,7 @@
 #include "modem.h"
 #include "modem_mfsk.h"
 #include "modem_psk.h"
+#include "solo/end_reason.h"
 #include "solo/protocol_plugin.h"
 #include "tcp_interfaces.h"
 
@@ -47,6 +49,20 @@
 #define MERCURY_BCAST_HEARD_CAP 8
 #define MERCURY_BCAST_SENT_CAP  16
 #define MERCURY_BCAST_FRAME_MAX 512
+#define MERCURY_BURST_CAP      32
+#define MERCURY_NOTICE_CAP     16
+#define MERCURY_DECODER_CAP    8
+#define MERCURY_RATE_HZ        8000
+#define MERCURY_MODE_POLL      (MERCURY_RATE_HZ / 2)  /* samples between looks at the mode */
+/* What an end nobody here asked for came from, by the time since a frame was last decoded. The core gives a peer up
+ * after 240 s, and its teardown of one gone quiet starts at 120 s (arq_fsm.c, ARQ_CAR_PEER_LOST_MS, _QUIET_MS). A peer
+ * that hung up was heard saying so, at most its answer's keydown ago, 27 s at the floor. In between: not known. */
+#define MERCURY_LOST_S         120.0
+#define MERCURY_HEARD_S        30.0
+/* The longest the core's own state may run ahead of its DISCONNECTED: the answer to a hang-up goes out first, 27 s at
+ * the floor. A call that never began says nothing at all. */
+#define MERCURY_ENDING_MAX     (60 * MERCURY_RATE_HZ)
+#define MERCURY_CALL_END_MAX   (2 * MERCURY_RATE_HZ)
 
 typedef struct {
     int    mode;
@@ -54,6 +70,21 @@ typedef struct {
     uint8_t data[MERCURY_BCAST_FRAME_MAX];
     size_t len;
 } MercuryBcastHeard;
+
+/* A frame decoded in a session or a call, for Solo's `telemetry`. */
+typedef struct {
+    char   mode[32];
+    double snr_db;
+    bool   has_cfo;
+    double cfo_hz;
+} MercuryBurst;
+
+/* The speed level a decoder thread announced for the frame it is about to report. */
+typedef struct {
+    bool      used;
+    pthread_t thread;
+    unsigned  level;
+} MercuryDecoder;
 
 static atomic_bool g_mercury_active = false;
 
@@ -93,6 +124,32 @@ typedef struct {
     int               ev_tail;
     int               ev_count;
 
+    /* What Solo's event stream is told, all under ev_lock. The core says that a session ended, not why. */
+    int               asked;        /* SOLO_END_CLIENT or _ABORT: how our side asked for the end; 0: it didn't */
+    bool              calling;      /* a CONNECT of ours that isn't up yet */
+    bool              up;
+    bool              own_disc;     /* our own DISCONNECT went out */
+    bool              leaving;      /* we aborted: no longer connected, whatever the core still has to send */
+    int64_t           over_since;   /* the core has been done with it since then; -1: it isn't */
+    bool              counting;     /* tx_base is this session's */
+    int64_t           tx_base;      /* of the core's count of bytes taken to send, at the session's start */
+    int64_t           tx_before;    /* acknowledged in earlier sessions */
+    int64_t           tx_acked;     /* ... and in this one */
+    bool              heard;        /* a frame was decoded since the CONNECT or the start */
+    int64_t           samples;      /* heard so far: the clock */
+    int64_t           heard_at;
+    MercuryDecoder    decoders[MERCURY_DECODER_CAP];
+    MercuryBurst      bursts[MERCURY_BURST_CAP];
+    int               burst_head;
+    int               burst_count;
+    MercuryBurst      popped;
+    bool              notices_on;
+    SoloProtocolNotice notices[MERCURY_NOTICE_CAP];
+    int               notice_head;
+    int               notice_count;
+    int               told_mode;    /* of my data, as last reported; -1: none in this session */
+    int64_t           next_mode_look;
+
     pthread_mutex_t   bcast_lock;
     int               next_bcast_key;
     int64_t           next_bcast_id;
@@ -114,11 +171,8 @@ static inline int16_t dbl_to_i16(double s)
     return (int16_t)lrint(v);
 }
 
-static void push_event(MercuryProtoState *st, const char *line)
+static void push_event_locked(MercuryProtoState *st, const char *line)
 {
-    if (!st || !line || line[0] == '\0')
-        return;
-    pthread_mutex_lock(&st->ev_lock);
     if (st->ev_count >= MERCURY_EVT_CAP) {
         st->ev_head = (st->ev_head + 1) % MERCURY_EVT_CAP;
         --st->ev_count;
@@ -126,6 +180,190 @@ static void push_event(MercuryProtoState *st, const char *line)
     snprintf(st->events[st->ev_tail], MERCURY_EVT_LINE_LEN, "%s", line);
     st->ev_tail = (st->ev_tail + 1) % MERCURY_EVT_CAP;
     ++st->ev_count;
+}
+
+/* DISCONNECTED with the reason, as far as it shows from outside the core; without one where it doesn't
+ * (solo/end_reason.h). Asked for by our side: that is why. A call that ended with nothing heard had no answer; if
+ * something was heard, it may have been an answer in a version of the protocol the core doesn't take. A session: lost
+ * after a long silence, the peer's doing if it was just heard. One exception the core doesn't show: it also ends a
+ * session by itself if a block of data fails its check, with a DISCONNECT of its own, and looks the same when the peer's
+ * application hangs up at the end that was called. The detail "presumed" marks an end with our own DISCONNECT. */
+static void end_line(char *out, size_t cap, const MercuryProtoState *st)
+{
+    const double silent_s = (double)(st->samples - st->heard_at) / MERCURY_RATE_HZ;
+    if (st->asked)
+        solo_end_line(out, cap, (SoloEndReason)st->asked, NULL);
+    else if (!st->up && st->calling && !st->heard)
+        solo_end_line(out, cap, SOLO_END_NO_ANSWER, NULL);
+    else if (st->up && silent_s >= MERCURY_LOST_S)
+        solo_end_line(out, cap, SOLO_END_LINK_LOST, NULL);
+    else if (st->up && st->heard && silent_s <= MERCURY_HEARD_S)
+        solo_end_line(out, cap, SOLO_END_PEER, st->own_disc ? "presumed" : NULL);
+    else
+        snprintf(out, cap, "DISCONNECTED");
+}
+
+static const char *mode_name_short(int mode);
+
+/* The mode behind a BITRATE line's speed level (modem.c, bitrate_level_from_payload_mode). */
+static int mode_of_level(unsigned level)
+{
+    switch (level) {
+    case 1:   return FREEDV_MODE_DATAC1;
+    case 3:   return FREEDV_MODE_DATAC3;
+    case 4:   return FREEDV_MODE_DATAC4;
+    case 15:  return FREEDV_MODE_DATAC15;
+    case 17:  return FREEDV_MODE_DATAC17;
+    case 25:  return FREEDV_MODE_QAM16C2;
+    case 26:  return FREEDV_MODE_DATAC17W;
+    case 27:  return FREEDV_MODE_QAM16C2W;
+    case 28:  return FREEDV_MODE_DATAN1;
+    case 29:  return FREEDV_MODE_QAM16N1;
+    case 30:  return FREEDV_MODE_QAM16N2;
+    case 31:  return FREEDV_MODE_QAM64C2;
+    case 32:  return FREEDV_MODE_QAM64C2W;
+    case 100: return MERCURY_MODE_MFSK;
+    case 103: return MERCURY_MODE_MFSK_N32;
+    case 104: return MERCURY_MODE_MFSK_W2;
+    case 110: return MERCURY_MODE_PSK3;
+    default:  return -1;
+    }
+}
+
+/* A decoder says BITRATE, then SN, for each frame, both on its own thread; the transmitter's BITRATE lines come on
+ * another. A frame of the control decoder has no BITRATE. */
+static void note_bitrate(MercuryProtoState *st, unsigned level)
+{
+    const pthread_t me = pthread_self();
+    MercuryDecoder *slot = NULL;
+    for (int i = 0; i < MERCURY_DECODER_CAP; ++i) {
+        MercuryDecoder *d = &st->decoders[i];
+        if (d->used && pthread_equal(d->thread, me)) {
+            slot = d;
+            break;
+        }
+        if (!d->used && !slot)
+            slot = d;
+    }
+    if (!slot)
+        return;
+    slot->used   = true;
+    slot->thread = me;
+    slot->level  = level;
+}
+
+static void note_frame(MercuryProtoState *st, double snr_db, bool has_cfo, double cfo_hz)
+{
+    const char *mode = "MercuryV2-control";
+    for (int i = 0; i < MERCURY_DECODER_CAP; ++i) {
+        MercuryDecoder *d = &st->decoders[i];
+        if (d->used && pthread_equal(d->thread, pthread_self())) {
+            mode = mode_name_short(mode_of_level(d->level));
+            d->used = false;
+        }
+    }
+    st->heard    = true;
+    st->heard_at = st->samples;
+    if (!st->up && !st->calling)
+        return;  /* not known to be for us */
+    if (st->burst_count >= MERCURY_BURST_CAP) {
+        st->burst_head = (st->burst_head + 1) % MERCURY_BURST_CAP;
+        --st->burst_count;
+    }
+    MercuryBurst *b = &st->bursts[(st->burst_head + st->burst_count++) % MERCURY_BURST_CAP];
+    snprintf(b->mode, sizeof(b->mode), "%s", mode);
+    b->snr_db  = snr_db;
+    b->has_cfo = has_cfo;
+    b->cfo_hz  = cfo_hz;
+}
+
+/* The core counts a byte when it leaves the queue to be sent. Solo's `tx_bytes` are those the peer has acknowledged:
+ * without the ones still in flight. What a lost or aborted session had in flight is dropped, not acknowledged. */
+static void count_acked(MercuryProtoState *st)
+{
+    arq_runtime_snapshot_t snap;
+    if (!arq_get_runtime_snapshot(&snap))
+        return;
+    const int64_t done = (int64_t)snap.tx_bytes - arq_fsm_tx_inflight_published();
+    const bool connected = arq_is_link_connected();  /* after: the numbers are then the session's */
+    pthread_mutex_lock(&st->ev_lock);
+    if (st->up && !st->counting && connected) {
+        st->counting  = true;
+        st->tx_base   = done;
+        st->tx_before += st->tx_acked;
+        st->tx_acked  = 0;
+    }
+    const bool heard = (double)(st->samples - st->heard_at) / MERCURY_RATE_HZ <= MERCURY_HEARD_S;
+    const bool drained = st->asked == SOLO_END_CLIENT && heard;  /* a hang-up waits until all is acknowledged */
+    if (st->up && st->counting && !st->leaving && (connected || drained) && done - st->tx_base > st->tx_acked)
+        st->tx_acked = done - st->tx_base;
+    pthread_mutex_unlock(&st->ev_lock);
+}
+
+/* Each change of the mode my data goes out in. The core doesn't show why, so only the first has a reason. */
+static void look_at_mode(MercuryProtoState *st)
+{
+    arq_runtime_snapshot_t snap;
+    const bool ok = arq_get_runtime_snapshot(&snap);
+    const bool leaving = arq_goodbye_progress() == 2;
+    pthread_mutex_lock(&st->ev_lock);
+    if (leaving)
+        st->own_disc = true;
+    const int mode = ok && snap.connected && snap.in_carousel ? snap.car_tx_mode : -1;
+    if (st->up && st->notices_on && mode >= 0 && mode != st->told_mode) {
+        if (st->notice_count >= MERCURY_NOTICE_CAP) {
+            st->notice_head = (st->notice_head + 1) % MERCURY_NOTICE_CAP;
+            --st->notice_count;
+        }
+        SoloProtocolNotice *n = &st->notices[(st->notice_head + st->notice_count++) % MERCURY_NOTICE_CAP];
+        memset(n, 0, sizeof(*n));
+        n->kind = SOLO_NOTICE_MODE;
+        if (st->told_mode >= 0)
+            snprintf(n->from, sizeof(n->from), "%s", mode_name_short(st->told_mode));
+        else
+            snprintf(n->reason, sizeof(n->reason), "start");
+        snprintf(n->to, sizeof(n->to), "%s", mode_name_short(mode));
+        if (snap.car_peer_snr_valid) {  /* how the peer hears me */
+            n->has    = SOLO_QUALITY_SNR;
+            n->snr_db = snap.car_peer_snr_db;
+        }
+        st->told_mode = mode;
+    }
+    pthread_mutex_unlock(&st->ev_lock);
+}
+
+/* The host's clock, and now and then the mode. */
+static void tick(MercuryProtoState *st, size_t n_samples)
+{
+    const bool active = st->connect_pending || arq_session_active();
+    pthread_mutex_lock(&st->ev_lock);
+    st->samples += (int64_t)n_samples;
+    if (active)
+        st->over_since = -1;
+    else if (st->over_since < 0)
+        st->over_since = st->samples;
+    else if (st->samples - st->over_since > (st->up ? MERCURY_ENDING_MAX : MERCURY_CALL_END_MAX))
+        st->up = st->calling = false;  /* the core won't say any more */
+    if (!active)
+        st->leaving = false;
+    const bool look = st->up && st->samples >= st->next_mode_look;
+    if (look)
+        st->next_mode_look = st->samples + MERCURY_MODE_POLL;
+    pthread_mutex_unlock(&st->ev_lock);
+    if (look) {
+        look_at_mode(st);
+        count_acked(st);
+    }
+}
+
+/* Our side ends what is under way, if anything is. */
+static void ask_end(MercuryProtoState *st, SoloEndReason how)
+{
+    const bool active = st->connect_pending || arq_session_active();
+    pthread_mutex_lock(&st->ev_lock);
+    if (active || st->calling || st->up)
+        st->asked = (int)how;
+    st->leaving = active && how == SOLO_END_ABORT;
     pthread_mutex_unlock(&st->ev_lock);
 }
 
@@ -165,7 +403,39 @@ static void on_mercury_tnc_event(const char *raw_line, void *user)
             arq_conn_get_calls(my_call, src, dst, CALLSIGN_MAX_SIZE);
             connected_peer_first(clean, sizeof(clean), my_call);
         }
-        push_event(st, clean);
+        pthread_mutex_lock(&st->ev_lock);
+        if (clean[0] == 'C') {
+            st->up        = true;
+            st->calling   = false;
+            st->own_disc  = false;
+            st->told_mode = -1;
+            st->counting  = false;
+            st->leaving   = false;
+            st->heard     = true;  /* its answer, or its call */
+            st->heard_at  = st->samples;
+        } else {
+            end_line(clean, sizeof(clean), st);
+            st->up = st->calling = st->heard = false;
+            st->asked = 0;
+        }
+        push_event_locked(st, clean);
+        pthread_mutex_unlock(&st->ev_lock);
+        return;
+    }
+
+    unsigned level = 0u;
+    double   snr   = 0.0;
+    if (sscanf(clean, "BITRATE (%u)", &level) == 1) {
+        pthread_mutex_lock(&st->ev_lock);
+        note_bitrate(st, level);
+        pthread_mutex_unlock(&st->ev_lock);
+    } else if (sscanf(clean, "SN %lf", &snr) == 1) {
+        float    hz  = 0.0f;
+        uint64_t age = 0u;
+        const bool has_cfo = modem_get_rx_freq_offset(&hz, &age) && age < 1000u;
+        pthread_mutex_lock(&st->ev_lock);
+        note_frame(st, snr, has_cfo, (double)hz);
+        pthread_mutex_unlock(&st->ev_lock);
     }
 }
 
@@ -331,6 +601,8 @@ static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtoco
     memset(st, 0, sizeof(*st));
     st->magic      = MERCURY_PROTO_MAGIC;
     st->base_bw_hz = ARQ_BANDWIDTH_FULL_HZ;
+    st->told_mode  = -1;
+    st->over_since = -1;
     st->host_log   = host ? host->log : NULL;
     st->host_ctx   = host ? host->ctx : NULL;
     pthread_mutex_init(&st->ev_lock, NULL);
@@ -428,6 +700,7 @@ static void mercury_proto_probe_idle(void *state, const double *rx_8k, size_t n_
         (void)mercury_host_tnc_command("LISTEN ON");
     }
 
+    tick(st, n_samples);
     int16_t rx_i16[MERCURY_AUDIO_CHUNK];
     for (size_t pos = 0u; pos < n_samples; pos += MERCURY_AUDIO_CHUNK) {
         size_t m = n_samples - pos;
@@ -481,6 +754,7 @@ static void mercury_proto_step(void *state, const double *rx_8k, size_t n_sample
             st->connect_pending = false;
     }
 
+    tick(st, n_samples);
     int16_t rx_i16[MERCURY_AUDIO_CHUNK];
     int16_t tx_i16[MERCURY_AUDIO_CHUNK];
     for (size_t pos = 0u; pos < n_samples; pos += MERCURY_AUDIO_CHUNK) {
@@ -512,6 +786,11 @@ static void mercury_proto_listen(void *state, int on)
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
     st->listening = (on != 0);
+    pthread_mutex_lock(&st->ev_lock);
+    const bool calling = st->calling;
+    pthread_mutex_unlock(&st->ev_lock);
+    if (!st->listening && calling)
+        ask_end(st, SOLO_END_ABORT);  /* LISTEN OFF drops a call too (arq_fsm.c, fsm_calling) */
     (void)mercury_host_tnc_command(st->listening ? "LISTEN ON" : "LISTEN OFF");
 }
 
@@ -531,6 +810,14 @@ static void mercury_proto_connect(void *state, const char *peer, int cap, int tr
     const char *src = st->my_call[0] ? st->my_call : "NOCALL";
     char ccmd[96];
     snprintf(ccmd, sizeof(ccmd), "CONNECT %s %s", src, peer);
+    pthread_mutex_lock(&st->ev_lock);
+    st->asked   = 0;
+    st->calling = true;
+    st->up      = false;
+    st->leaving = false;
+    st->heard   = false;
+    st->over_since = -1;
+    pthread_mutex_unlock(&st->ev_lock);
     st->connect_pending = true;
     st->connect_pending_ticks = 200; /* 2 s guard while ARQ thread dequeues CONNECT */
     (void)mercury_host_tnc_command(ccmd);
@@ -541,6 +828,7 @@ static void mercury_proto_disconnect(void *state)
     MercuryProtoState *st = (MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
+    ask_end(st, SOLO_END_CLIENT);
     st->connect_pending = false;
     (void)mercury_host_tnc_command("DISCONNECT");
 }
@@ -550,6 +838,7 @@ static void mercury_proto_abort(void *state)
     MercuryProtoState *st = (MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return;
+    ask_end(st, SOLO_END_ABORT);
     st->connect_pending = false;
     (void)mercury_host_tnc_command("ABORT");
 }
@@ -584,12 +873,28 @@ static int mercury_proto_session_state(const void *state)
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return SOLO_PROTO_STATE_IDLE;
 
-    if (arq_goodbye_progress() == 2)
-        return SOLO_PROTO_STATE_DISCONNECTING;
-    if (arq_is_link_connected())
+    const int  goodbye   = arq_goodbye_progress();
+    const bool connected = arq_is_link_connected();
+    MercuryProtoState *const mut = (MercuryProtoState *)state;
+    pthread_mutex_lock(&mut->ev_lock);
+    const bool leaving = st->leaving;
+    /* The core is done before it says DISCONNECTED: after its last burst. Solo takes the reason with the state, so the
+     * session ends here only once the line has been taken. */
+    bool untold = st->up || st->calling;
+    for (int i = 0; i < st->ev_count; ++i)
+        untold |= strncmp(st->events[(st->ev_head + i) % MERCURY_EVT_CAP], "DISCONNECTED", 12) == 0;
+    pthread_mutex_unlock(&mut->ev_lock);
+
+    if (connected && !leaving)
         return SOLO_PROTO_STATE_CONNECTED;
-    if (st->connect_pending || arq_call_in_progress())
+    if (goodbye != 0 || leaving)
+        return SOLO_PROTO_STATE_DISCONNECTING;
+    /* Not arq_call_in_progress(): it says yes whenever the event loop holds the lock, and Solo then took a call to be
+     * coming in, and dropped its own. */
+    if (st->connect_pending || arq_session_active())
         return SOLO_PROTO_STATE_CONNECTING;
+    if (untold)
+        return SOLO_PROTO_STATE_DISCONNECTING;
     /* When morphed/stepped by ProtocolDispatcher, returning IDLE once the
      * session ends lets Solo auto-unmorph back to idle watch. */
     if (st->activated)
@@ -648,8 +953,12 @@ static int64_t mercury_proto_tx_bytes(const void *state)
     const MercuryProtoState *st = (const MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC)
         return 0;
-    arq_runtime_snapshot_t snap;
-    return arq_get_runtime_snapshot(&snap) ? (int64_t)snap.tx_bytes : 0;
+    MercuryProtoState *const mut = (MercuryProtoState *)state;
+    count_acked(mut);
+    pthread_mutex_lock(&mut->ev_lock);
+    const int64_t n = st->tx_before + st->tx_acked;
+    pthread_mutex_unlock(&mut->ev_lock);
+    return n;
 }
 
 static int64_t mercury_proto_rx_bytes(const void *state)
@@ -694,6 +1003,67 @@ static int mercury_proto_session_snr(const void *state, double *snr_out)
     return 1;
 }
 
+static int mercury_proto_take_rx_burst(void *state, SoloProtocolBurstInfo *out)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out)
+        return 0;
+    pthread_mutex_lock(&st->ev_lock);
+    const bool any = st->burst_count > 0;
+    if (any) {
+        st->popped     = st->bursts[st->burst_head];
+        st->burst_head = (st->burst_head + 1) % MERCURY_BURST_CAP;
+        --st->burst_count;
+    }
+    pthread_mutex_unlock(&st->ev_lock);
+    if (!any)
+        return 0;
+    snprintf(out->mode, sizeof(out->mode), "%s", st->popped.mode);
+    out->n_cw      = 1;
+    out->decoded   = 1;  /* the core says nothing of one that didn't */
+    out->failed    = 0;
+    out->lost      = 0;
+    out->has_snr   = 1;
+    out->snr_db    = st->popped.snr_db;
+    out->cfo_hz    = st->popped.has_cfo ? st->popped.cfo_hz : 0.0;
+    out->tone_rows = out->tone_cols = 0u;
+    out->eq_syms_count = 0u;
+    return 1;
+}
+
+static int mercury_proto_rx_burst_detail(void *state, SoloProtocolBurstDetail *out)
+{
+    const MercuryProtoState *st = (const MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out || out->struct_size < SOLO_BURST_DETAIL_MIN_SIZE)
+        return 0;
+    out->overheard = 0;
+    out->note[0]   = '\0';
+    out->data_len  = 0u;
+    if (out->struct_size >= offsetof(SoloProtocolBurstDetail, repaired_cw) + sizeof(out->repaired_cw)) {
+        out->has    = st->popped.has_cfo ? SOLO_QUALITY_CFO : 0u;
+        out->cfo_hz = st->popped.cfo_hz;
+    }
+    return 1;
+}
+
+static int mercury_proto_take_notice(void *state, SoloProtocolNotice *out)
+{
+    MercuryProtoState *st = (MercuryProtoState *)state;
+    if (!st || st->magic != MERCURY_PROTO_MAGIC || !out || out->struct_size < sizeof(*out))
+        return 0;
+    const uint32_t size = out->struct_size;
+    pthread_mutex_lock(&st->ev_lock);
+    const bool any = st->notice_count > 0;
+    if (any) {
+        *out = st->notices[st->notice_head];
+        st->notice_head = (st->notice_head + 1) % MERCURY_NOTICE_CAP;
+        --st->notice_count;
+    }
+    pthread_mutex_unlock(&st->ev_lock);
+    out->struct_size = size;
+    return any ? 1 : 0;
+}
+
 static size_t mercury_proto_list_modes(const void *state, int bw_cap, char *out, size_t cap)
 {
     (void)state;
@@ -722,6 +1092,14 @@ static int mercury_proto_set_option(void *state, const char *key, const char *va
     MercuryProtoState *st = (MercuryProtoState *)state;
     if (!st || st->magic != MERCURY_PROTO_MAGIC || !key || !value)
         return -1;
+    if (strcmp(key, "notices") == 0) {  /* Solo's own: somebody listens to the events */
+        pthread_mutex_lock(&st->ev_lock);
+        st->notices_on = strcmp(value, "1") == 0;
+        if (!st->notices_on)
+            st->notice_count = 0;
+        pthread_mutex_unlock(&st->ev_lock);
+        return 0;
+    }
     if (strcmp(key, "bandwidth_hz") == 0) {
         int hz = parse_bw_hz(atoi(value));
         if (!hz)
@@ -908,7 +1286,7 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     mercury_proto_rx_bytes,
     mercury_proto_take_event,
     mercury_proto_session_snr,
-    NULL, /* take_rx_burst */
+    mercury_proto_take_rx_burst,
     NULL, /* take_rx_preview */
     mercury_proto_list_modes,
     mercury_proto_set_option,
@@ -916,6 +1294,9 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     &kMercuryBcastVTable,
     NULL, /* take_tx_chunk */
     NULL, /* ping */
+    mercury_proto_rx_burst_detail,
+    NULL, /* take_spot */
+    mercury_proto_take_notice,
 };
 
 SOLO_PLUGIN_EXPORT const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
