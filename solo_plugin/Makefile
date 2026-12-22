@@ -14,9 +14,10 @@
 #   Windows  %LOCALAPPDATA%\solo\plugins   (stop Solo first: Windows locks a loaded DLL)
 #
 # Usage:
-#   make -C solo_plugin [SOLO_DIR=../solo] [PLUGIN_DIR=<dir>]
+#   make -C solo_plugin [PLUGIN_DIR=<dir>] [SOLO_DIR=<Solo checkout>]
 #   make -C solo_plugin bundle  (build only, copy nothing)
 #   make -C solo_plugin check   (build, then test_events.c, and load, init/destroy twice, unload: test_unload.c)
+#   make -C solo_plugin tests   (build check's programs, run nothing)
 #   make -C solo_plugin clean   (add OS=Windows_NT for build-w64)
 #
 # Windows (x64) uses MinGW-w64, as Mercury itself does: its threads are POSIX ones,
@@ -27,7 +28,14 @@
 # which copies nothing unless PLUGIN_DIR is given; copy build-w64/mercury over.
 
 ROOT       := ..
-SOLO_DIR   ?= $(ROOT)/../solo
+
+# The plugin's own version, which names its releases (make-bundle.sh and the Solo
+# plugin workflow read it). Solo shows Mercury's version instead.
+PLUGIN_VERSION := 0.2.0
+
+# Solo's ABI headers: the copies in solo_abi/, or those of a Solo checkout.
+SOLO_DIR   ?=
+SOLO_INC   := $(if $(strip $(SOLO_DIR)),$(SOLO_DIR)/engine,solo_abi)
 
 # Where Solo looks for the user's plugins (Solo's app/options.cpp, default_plugin_dirs).
 ifeq ($(OS),Windows_NT)
@@ -50,7 +58,7 @@ GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo
 
 BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibility=hidden \
                -DGIT_HASH=\"$(GIT_HASH)\" \
-               -I$(SOLO_DIR)/engine \
+               -I$(SOLO_INC) \
                -I$(ROOT) \
                -I$(ROOT)/modem/freedv \
                -I$(ROOT)/modem/mfsk \
@@ -204,15 +212,17 @@ RAPTORQ_INC := -I$(ROOT)/datalink_broadcast/raptorq/include -I$(ROOT)/datalink_b
 
 # The names CMake gives Solo's own plugins on each system.
 ifeq ($(OS),Windows_NT)
+  EXE       := .exe
   PHY_LIB   := $(BUNDLE_DIR)/mercury_phy.dll
   PROTO_LIB := $(BUNDLE_DIR)/mercury_protocol.dll
 else
+  EXE       :=
   PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
   PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
 endif
 MDL_OUT   := $(BUNDLE_DIR)/mercury_mdl.json
 
-.PHONY: all bundle install clean check check-solo-headers
+.PHONY: all bundle install clean check tests check-solo-headers print-version
 
 all: install
 
@@ -234,11 +244,14 @@ else
 endif
 
 check-solo-headers:
-	@test -f "$(SOLO_DIR)/engine/solo/phy_plugin.h" || { \
-		echo "ERROR: Solo headers not found at SOLO_DIR=$(SOLO_DIR)"; \
-		echo "Pass SOLO_DIR=/path/to/solo"; \
+	@test -f "$(SOLO_INC)/solo/phy_plugin.h" || { \
+		echo "ERROR: no Solo headers in $(SOLO_INC)"; \
+		echo "SOLO_DIR must be a Solo checkout, or left out to use solo_abi/"; \
 		exit 1; \
 	}
+
+print-version:
+	@echo $(PLUGIN_VERSION)
 
 $(OBJ_DIR)/solo_plugin/%.o: %.c mercury_ids.h
 	@mkdir -p $(dir $@)
@@ -289,19 +302,21 @@ $(MDL_OUT): mercury_mdl.json
 
 # Load the protocol module as Solo does, init and destroy it twice and unload
 # it: no thread of Mercury's may outlive destroy (test_unload.c).
-TEST_UNLOAD := $(BUILD_DIR)/test_unload
+TEST_UNLOAD := $(BUILD_DIR)/test_unload$(EXE)
 
 $(TEST_UNLOAD): test_unload.c
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_DIR)/engine -o $@ $< $(DL_LIBS)
+	$(CC) -Wall -O1 -std=gnu11 -I$(SOLO_INC) -o $@ $< $(DL_LIBS)
 
 # The plugin's events, as Solo reads them (test_events.c).
-TEST_EVENTS := $(BUILD_DIR)/test_events
+TEST_EVENTS := $(BUILD_DIR)/test_events$(EXE)
 
 $(TEST_EVENTS): test_events.c mercury_protocol.c mercury_ids.h $(PROTO_OBJS)
 	$(CC) $(BASE_CFLAGS) -o $@ $< $(filter-out $(OBJ_DIR)/solo_plugin/mercury_protocol.o,$(PROTO_OBJS)) $(SYS_LIBS)
 
-check: bundle $(TEST_UNLOAD) $(TEST_EVENTS)
+tests: bundle $(TEST_UNLOAD) $(TEST_EVENTS)
+
+check: tests
 	./$(TEST_EVENTS)
 	./$(TEST_UNLOAD) $(PROTO_LIB)
 

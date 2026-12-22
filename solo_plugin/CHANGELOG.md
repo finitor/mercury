@@ -1,0 +1,56 @@
+# Changelog: Mercury plugin for Solo
+
+These are the plugin's own versions. Solo shows the version of the Mercury it was built from instead.
+
+## 0.2.0 (2026-12-22)
+
+Built from upstream `mercuryv2` at `3a1b4471`, 236 commits after Mercury 1.9.28. Its sessions still work with 1.9.28,
+and with nothing older. It loads in Solo 0.5.0 or later; what is new for Solo below needs 0.16.0.
+
+- Upstream's changes from 14 to 19 December: payload compression, negotiated with the other station; a slower mode after
+  a round that loses more than half; fixes around aborts, hang-ups and calls.
+- Solo plots the constellation of each frame received in a session, the call and the short replies included. The MFSK
+  modes have none. This reads out more of Mercury's modem code, and changes nothing it sends.
+- Solo is told why a session ended, where the plugin can tell; each frame decoded in a session; each change of the mode
+  data goes out in; and when a control frame or a call is coming in.
+- Fixed: for an instant Solo saw a call come in that wasn't there, and dropped the one it was about to place.
+- Fixed: a session could end in Solo without its reason, or show the wrong state while hanging up.
+- Fixed: bytes counted as sent before the other station had acknowledged them.
+
+Tested on macOS (Apple Silicon):
+
+- `make check`, and a cross-build for Windows.
+- `solo-plugin-check`, with 20 of 20 frames in each of its three modes.
+- Over simulated audio without noise, 600 bytes each way and a hang-up: a session between two Solo stations, and
+  sessions with an unmodified standalone Mercury 1.9.28, each calling the other.
+- Upstream's tests of the FreeDV, PSK and control codecs.
+
+Not tested: sessions on Linux, Windows or an Intel Mac, and anything on the air.
+
+## 0.1.0 (2026-12-14)
+
+Built from upstream `mercuryv2` at `2e808f03`, 111 commits after Mercury 1.9.28. Its sessions work with 1.9.28, and
+with nothing older. Before this it was built from `910a1c4e`, just before 1.9.26, and connected to 1.9.25 and 1.9.26.
+
+- Sessions at 500, 2300 and 2750 Hz, broadcasts, and calls while idle.
+- Upstream's new modes: PSK3, the short control frame PSKC, and 64-QAM, which stays off as it does in Mercury.
+- Solo shows it as MercuryV2, in the mode names too. Its ID is still `mercury`, so settings carry over.
+- Windows, as DLLs built with MinGW-w64.
+- `make` installs the plugin in the folder Solo searches.
+- Builds without a Solo checkout: Solo's ABI headers are included.
+- Fixed: a station that called was told it had connected to itself.
+- Fixed: Solo crashed when it unloaded the plugin, because Mercury's session threads were still running.
+
+Tested:
+
+- `make check` on Linux (x86-64), macOS (Apple Silicon and Intel) and Windows Server 2022. It loads, starts, stops and
+  unloads the plugin, but sends no audio.
+
+And on macOS (Apple Silicon) only, over simulated audio without noise:
+
+- `solo-plugin-check`, with 20 of 20 frames in each of its three modes.
+- A session between two Solo hosts, with data both ways.
+- Sessions with an unmodified standalone Mercury 1.9.28, each calling the other, with data both ways.
+- The same with the plugin from the packed zip, with Solo calling.
+
+Not tested: sessions on Linux, Windows or an Intel Mac, and anything on the air.
