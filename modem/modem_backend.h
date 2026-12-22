@@ -70,6 +70,10 @@ struct modem_backend {
     int   (*nin)(void *ctx);
     int   (*rawdata_rx)(void *ctx, uint8_t *bytes_out, const int16_t *demod_in);
     void  (*get_stats)(void *ctx, int *sync, float *snr);
+    /* How far the SNR of the frame rawdata_rx last returned moved within it:
+     * the spread of its segments' readings (dB), 0 when unknown (optional;
+     * null-checked).  The carousel reads a steady link from it (MFSK). */
+    float (*rx_fade_db)(void *ctx);
     int   (*get_rx_status)(void *ctx);
     /* The mode of the frame rawdata_rx last returned, for a codec that
      * decodes more than one (optional; null-checked, the worker's mode
@@ -107,6 +111,11 @@ struct modem_backend {
      * sample-clock error shifts the band's centre by).  Optional
      * (null-checked); returns 0 when the backend has no estimate. */
     int   (*get_freq_offset)(void *ctx, float *hz);
+
+    /* The constellation of the frame rawdata_rx last returned: up to `cap`
+     * symbols as interleaved re, im.  Returns how many.  Optional
+     * (null-checked); 0 when the backend has none. */
+    int   (*rx_symbols)(void *ctx, float *iq, int cap);
 };
 
 static inline bool modem_codec_valid(const modem_codec_t *c)

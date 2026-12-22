@@ -1427,6 +1427,21 @@ int freedv_get_freq_offset(struct freedv *f, float *hz) {
   *hz = f->ofdm->foff_est_hz;
   return 1;
 }
+int freedv_get_rx_symbols(struct freedv *f, float *iq, int cap) {
+  if (!is_ofdm_mode(f) || !f->ofdm || !f->rx_syms || !f->rx_amps || !iq || cap <= 0) return 0;
+  int bps = f->ofdm->bps;
+  int have = ofdm_get_bits_per_packet(f->ofdm) / bps;
+  int n = have < cap ? have : cap;
+  float turn = bps < 6 ? sqrtf(0.5f) : 0.0f; /* the QPSK and 16QAM tables stand on a corner */
+  for (int i = 0; i < n; i++) {
+    int k = (int)((long)i * have / n);
+    float g = 1.0f / (f->rx_amps[k] + 1E-12f);
+    float re = f->rx_syms[k].real * g, im = f->rx_syms[k].imag * g;
+    iq[2 * i] = turn > 0.0f ? (re - im) * turn : re;
+    iq[2 * i + 1] = turn > 0.0f ? (re + im) * turn : im;
+  }
+  return n;
+}
 
 /* Which CRC a frame of unpacked bits carries under f's seed: 1 plain, 2
  * seeded, 0 neither (or a class f does not accept). */

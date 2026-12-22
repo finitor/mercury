@@ -162,6 +162,9 @@ typedef struct
     float    rx_snr;
     /* RX_CAROUSEL: how long ago the frame ended when it was decoded. */
     uint32_t rx_age_ms;
+    /* RX_CAROUSEL: how far its SNR moved within it (dB), 0 when unknown
+     * (modem_backend_t.rx_fade_db). */
+    float    rx_fade_db;
 
     /* RX_RIVAL: an ACCEPT from car_called_crc to rival_caller_crc, or a CALL
      * to car_called_crc from rival_caller_crc (0: unknown), remote_call its
@@ -184,17 +187,24 @@ typedef struct
      * address so a station listening on multiple SSIDs shows the dialed one. */
     char     local_call[CALLSIGN_MAX_SIZE];
 
-    /* RX_CALL / RX_ACCEPT: the frame's encryption bit (arq_crypto.h). */
+    /* RX_CALL / RX_ACCEPT: the frame's encryption bit (arq_crypto.h) and
+     * its compression bit (car_comp.h, #506). */
     bool     crypto;
+    bool     compress;
 } arq_event_t;
 
-/* The steps of a connect's encryption negotiation (crypto_negotiate). */
+/* The steps of a connect's encryption and compression negotiations
+ * (crypto_negotiate, compression_negotiate). */
 typedef enum {
-    ARQ_NEG_CALL_OUT,     /* a CONNECT picks its session id (low bit
-                             clear): offer?  The offer is its low bit.     */
+    ARQ_NEG_CALL_OUT,     /* a CONNECT picks its session id (offer bits
+                             clear): offer?  The offer is its bit.         */
     ARQ_NEG_CALL_IN,      /* we take a CALL: what it offered               */
     ARQ_NEG_ACCEPT_OUT,   /* our ACCEPT is built: take the offer?          */
     ARQ_NEG_ACCEPT_IN,    /* the ACCEPT of our CALL: what it took          */
+    ARQ_NEG_CALL_TX,      /* a CALL is built: did its CONNECT offer?
+                             (compression only, #506)                     */
+    ARQ_NEG_SESSION_UP,   /* the carousel is up: does the session compress?
+                             (compression only, #506)                     */
 } arq_neg_step_t;
 
 /* ======================================================================
@@ -300,6 +310,11 @@ typedef struct
                                         * DISCONNECT tears down regardless
                                         * (CONNECTED), the callee ending stops
                                         * waiting for an answer (DISCONNECTING) */
+    uint64_t abort_key_by_ms;          /* the callee's ABORT: the key-by time
+                                        * abort_key_by set, which its
+                                        * DISCONNECT's copies were timed to.
+                                        * The holds move teardown_deadline_ms
+                                        * on, not this.  0: no ABORT's      */
     char     pending_connect_call[CALLSIGN_MAX_SIZE];
                                        /* a CONNECT that came during the
                                         * teardown, placed once it completes;
@@ -407,6 +422,10 @@ typedef struct
     /** Read up to len bytes from the TX buffer; returns bytes actually read. */
     int  (*tx_read)(uint8_t *buf, size_t len);
 
+    /** Optional: of what the last tx_read returned, the application's bytes
+     *  (an encrypted record is longer, a compressed one shorter). */
+    int  (*tx_read_app)(void);
+
     /** Send BUFFER status (bytes remaining) to TCP interface. */
     void (*send_buffer_status)(int backlog_bytes);
 
@@ -434,6 +453,14 @@ typedef struct
      *  encrypts. */
     bool (*crypto_negotiate)(arq_neg_step_t step, const char *remote_call,
                              uint8_t session_id, bool peer_bit);
+    /** The compression negotiation (#506), the same steps: the offer as a
+     *  CONNECT picks its id (CALL_OUT, before the id's other offer bits are
+     *  set), the id once it is final (CALL_ID), what a taken CALL offered
+     *  (CALL_IN), the answer on our ACCEPT (ACCEPT_OUT), what the ACCEPT of
+     *  our CALL took (ACCEPT_IN), and whether the car compresses
+     *  (SESSION_UP).  Optional: NULL never offers. */
+    bool (*compression_negotiate)(arq_neg_step_t step, const char *remote_call,
+                                  uint8_t session_id, bool peer_bit);
     /** Stop what the modem is keying: a session that ends with no peer left
      *  to hear it does not play its keydown out.  Optional. */
     void (*cut_tx)(const char *why);
@@ -513,7 +540,8 @@ int arq_fsm_timeout_ms(const arq_session_t *sess, uint64_t now);
 /** The carrier the next CALL goes out on: the control mode for the first
  *  ARQ_CALL_FAST_SLOTS, then MFSK and the control mode alternately -- or,
  *  wider than 500 Hz with arq:call_mfsk500 on (the default), the floor and
- *  then the 500 Hz MFSK twice. */
+ *  then the 500 Hz MFSK twice.  With arq:call_scanning, the control mode but
+ *  for every ARQ_CALL_SCAN_FLOOR_EVERY-th, on the floor. */
 int arq_call_carrier(const arq_session_t *sess);
 /** Whether a pattern can arrive now (the modem's detector runs only then). */
 bool arq_fsm_expect_pattern(const arq_session_t *sess, uint64_t now);
@@ -527,6 +555,14 @@ int arq_fsm_channel_keyed(const arq_session_t *sess);
  *  the peer's: the frame that tells the peer the session is over, which
  *  ABORT does not cut (arq.c). */
 bool arq_fsm_keydown_tells_peer(const arq_session_t *sess);
+/** The station has no session left at all (STATION-ID-PLAN.md, "No
+ *  session"): LISTENING or DISCONNECTED, with no teardown step owed (no reply
+ *  to the peer's DISCONNECT, no linger, no ACCEPT fallback hold), no seed (the
+ *  ACCEPT fallback's), no DISCONNECT due for a stale ACCEPT and no
+ *  CONNECT deferred.  Only then is a station ID keyed.  Not
+ *  arq_session_active(), which is false through all of these.  Our own
+ *  keying is not looked at: the caller counts it as a signal. */
+bool arq_fsm_finished(const arq_session_t *sess);
 /** Whether the FSM will still tell the host DISCONNECTED for this session:
  *  it is up, or it ended on the peer's DISCONNECT and the reply (then the
  *  notice) is still to go.  A host DISCONNECT or ABORT is answered at once

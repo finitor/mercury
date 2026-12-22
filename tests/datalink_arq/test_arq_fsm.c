@@ -26,6 +26,10 @@ static int setenv(const char *name, const char *value, int overwrite)
 static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #endif
 
+#ifdef __linux__
+#include <sys/resource.h>   /* the allocation-failure test, below: Linux only */
+#include <unistd.h>
+#endif
 #include "unity.h"
 #include "fff.h"
 
@@ -56,6 +60,7 @@ FAKE_VALUE_FUNC(bool, fake_channel_busy);
 FAKE_VALUE_FUNC(int, fake_tx_read, uint8_t *, size_t);
 FAKE_VOID_FUNC(fake_send_buffer_status, int);
 FAKE_VALUE_FUNC(bool, fake_crypto_negotiate, arq_neg_step_t, const char *, uint8_t, bool);
+FAKE_VALUE_FUNC(bool, fake_compression_negotiate, arq_neg_step_t, const char *, uint8_t, bool);
 FAKE_VOID_FUNC(fake_cut_tx, const char *);
 
 static arq_fsm_callbacks_t test_callbacks = {
@@ -149,9 +154,11 @@ void setUp(void)
 /* Tests that set these put them back here: a failed assertion leaves at once. */
 void tearDown(void)
 {
+    if (sess.car) car_set_comp(sess.car, false);   /* a fake negotiation can turn it on (#506) */
     atomic_store(&arq_call_retry_slots, ARQ_CALL_RETRY_SLOTS_DEFAULT);
     arq_protocol_set_call_max_s(ARQ_CALL_MAX_S_DEFAULT);
     arq_protocol_set_call_mfsk500(ARQ_CALL_MFSK500_DEFAULT);
+    arq_protocol_set_call_scanning(ARQ_CALL_SCANNING_DEFAULT);
     unsetenv("MERCURY_CONNECT_DEAF_DB");
     arq_protocol_set_answer_bw500(ARQ_ANSWER_BW500_DEFAULT);
 }
@@ -221,10 +228,14 @@ void test_connect_offer_is_the_session_ids_low_bit(void)
     arq_fsm_set_callbacks(&test_callbacks);
 }
 
-/* A CONNECT's session id is never 0, and its low bit (the encryption
- * offer) is clear without an offer */
-void test_connect_session_id_offers_nothing(void)
+/* A CONNECT's session id is never 0, its low bit (the encryption offer) is
+ * clear without an offer, and bits 1-6 are random: every value from 1 to 63
+ * comes up, compression offered or not (#506).  A DISCONNECT names its session
+ * by the id alone, so an id every compressed call shared would let one end
+ * another's. */
+static void session_ids_are_random(void)
 {
+    bool seen[64] = { false };
     for (uint64_t t = 1000; t < 1000 + 2 * 63; t++)
     {
         mock_set_uptime_ms(t);
@@ -235,7 +246,209 @@ void test_connect_session_id_offers_nothing(void)
         TEST_ASSERT_NOT_EQUAL(0, sess.session_id);
         TEST_ASSERT_EQUAL(0, sess.session_id & ARQ_CALL_CRYPTO_OFFER);
         TEST_ASSERT_EQUAL(0, sess.session_id & ~ARQ_CONNECT_SESSION_MASK);
+        unsigned r = sess.session_id >> 1;
+        TEST_ASSERT_TRUE(r >= 1 && r <= 63);
+        seen[r] = true;
     }
+    for (unsigned r = 1; r <= 63; r++)
+        TEST_ASSERT_TRUE_MESSAGE(seen[r], "a random part never came up");
+}
+
+void test_connect_session_id_offers_nothing(void)
+{
+    session_ids_are_random();
+    RESET_FAKE(fake_compression_negotiate);
+    fake_compression_negotiate_fake.return_val = true;
+    test_callbacks.compression_negotiate = fake_compression_negotiate;
+    arq_fsm_set_callbacks(&test_callbacks);
+    session_ids_are_random();
+    test_callbacks.compression_negotiate = NULL;
+    arq_fsm_set_callbacks(&test_callbacks);
+}
+
+static bool offers_compression;
+static bool compression_offer(arq_neg_step_t step, const char *peer, uint8_t id, bool bit)
+{
+    (void)peer; (void)id; (void)bit;
+    return (step == ARQ_NEG_CALL_OUT || step == ARQ_NEG_CALL_TX) && offers_compression;
+}
+
+static uint8_t sent_call[ARQ_CONTROL_FRAME_SIZE];
+static void keep_sent_call(int mode, int ptype, size_t len, const uint8_t *frame, int rounds)
+{
+    (void)mode; (void)ptype; (void)rounds;
+    memcpy(sent_call, frame, len < sizeof(sent_call) ? len : sizeof(sent_call));
+}
+
+/* The compression offer is decided once per CONNECT, under its final id (the
+ * encryption offer in), and every CALL asks what was decided and carries it
+ * (#506). */
+void test_connect_carries_the_compression_offer_in_the_call(void)
+{
+    for (int on = 0; on <= 1; on++)
+    {
+        offers_compression = on;
+        RESET_FAKE(fake_compression_negotiate);
+        RESET_FAKE(fake_crypto_negotiate);
+        fake_compression_negotiate_fake.custom_fake = compression_offer;
+        fake_crypto_negotiate_fake.return_val = true;
+        test_callbacks.compression_negotiate = fake_compression_negotiate;
+        test_callbacks.crypto_negotiate = fake_crypto_negotiate;
+        arq_fsm_set_callbacks(&test_callbacks);
+        arq_fsm_init(&sess);
+
+        snprintf(arq_conn.my_call_sign, CALLSIGN_MAX_SIZE, "%s", "A0AAA");
+        arq_conn.bw = 2300;
+        memset(sent_call, 0, sizeof(sent_call));
+        fake_send_tx_frame_fake.custom_fake = keep_sent_call;
+        arq_event_t ev = make_event(ARQ_EV_APP_CONNECT);
+        strncpy(ev.remote_call, "TEST1", CALLSIGN_MAX_SIZE);
+        arq_fsm_dispatch(&sess, &ev);
+        TEST_ASSERT_EQUAL_INT(ARQ_CONN_CALLING, sess.conn_state);
+        TEST_ASSERT_EQUAL(ARQ_CALL_CRYPTO_OFFER, sess.session_id & ARQ_CALL_CRYPTO_OFFER);
+
+        TEST_ASSERT_EQUAL_HEX8(PACKET_TYPE_ARQ_CALL2, frame_header_packet_type(sent_call[0]));
+        TEST_ASSERT_EQUAL(on, arq_protocol_connect_compress(sent_call));
+        TEST_ASSERT_EQUAL_INT(2, fake_compression_negotiate_fake.call_count);
+        for (unsigned i = 0; i < fake_compression_negotiate_fake.call_count; i++)
+        {
+            TEST_ASSERT_EQUAL_INT(i ? ARQ_NEG_CALL_TX : ARQ_NEG_CALL_OUT,
+                                  fake_compression_negotiate_fake.arg0_history[i]);
+            TEST_ASSERT_EQUAL_HEX8(sess.session_id, fake_compression_negotiate_fake.arg2_history[i]);
+        }
+    }
+    fake_compression_negotiate_fake.custom_fake = NULL;
+    arq_conn.bw = 0;
+    test_callbacks.compression_negotiate = NULL;
+    test_callbacks.crypto_negotiate = NULL;
+    arq_fsm_set_callbacks(&test_callbacks);
+}
+
+static void accept_until_fallback(void);
+
+/* #803 review: a caller whose compression models do not allocate, the peer
+ * having taken the offer, must end the session at connect -- before it keys a
+ * first round of plain blocks at a peer that reads them as compressed (the
+ * peer drops the first byte of a block that starts with 0x00: silent
+ * corruption).  The allocation is made to fail by capping the address space
+ * a little above what the process uses; not under a sanitizer, which reserves
+ * its own and would not live under the cap. */
+void test_caller_without_memory_for_the_models_closes_at_connect(void)
+{
+#if !defined(__linux__)
+    TEST_IGNORE_MESSAGE("needs /proc/self/statm and RLIMIT_AS: Linux only");
+#elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    TEST_IGNORE_MESSAGE("an address-space cap does not hold under a sanitizer");
+#else
+    RESET_FAKE(fake_compression_negotiate);
+    fake_compression_negotiate_fake.return_val = true;
+    test_callbacks.compression_negotiate = fake_compression_negotiate;
+    arq_fsm_set_callbacks(&test_callbacks);
+
+    arq_event_t ev = make_event(ARQ_EV_APP_LISTEN);
+    arq_fsm_dispatch(&sess, &ev);
+    ev = make_event(ARQ_EV_APP_CONNECT);
+    strncpy(ev.remote_call, "DST1", CALLSIGN_MAX_SIZE);
+    arq_fsm_dispatch(&sess, &ev);
+
+    unsigned long pages = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQUAL_INT(1, fscanf(f, "%lu", &pages));
+    fclose(f);
+    struct rlimit old, cap;
+    TEST_ASSERT_EQUAL_INT(0, getrlimit(RLIMIT_AS, &old));
+    cap = old;
+    cap.rlim_cur = (rlim_t)pages * (rlim_t)sysconf(_SC_PAGESIZE) + (1u << 20);
+    TEST_ASSERT_EQUAL_INT(0, setrlimit(RLIMIT_AS, &cap));
+
+    ev = make_event(ARQ_EV_RX_ACCEPT);
+    ev.session_id = sess.session_id;
+    ev.compress = true;
+    strncpy(ev.remote_call, "DST1", CALLSIGN_MAX_SIZE);
+    arq_fsm_dispatch(&sess, &ev);
+
+    setrlimit(RLIMIT_AS, &old);
+    TEST_ASSERT_NOT_NULL_MESSAGE(car_failed(sess.car), "the car did not fail on a missing model");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(ARQ_CONN_DISCONNECTING, sess.conn_state, "the session was not ended at connect");
+#endif
+}
+
+/* The callee takes the CALL's compression bit to the negotiation once per
+ * session, as it does the encryption bit: a repeat of the CALL is not asked
+ * again, so the answer to the first stands (#506, specs/connect). */
+void test_compression_offer_of_a_call_is_asked_once(void)
+{
+    RESET_FAKE(fake_compression_negotiate);
+    fake_compression_negotiate_fake.return_val = true;
+    test_callbacks.compression_negotiate = fake_compression_negotiate;
+    arq_fsm_set_callbacks(&test_callbacks);
+
+    arq_event_t ev = make_event(ARQ_EV_APP_LISTEN);
+    arq_fsm_dispatch(&sess, &ev);
+    ev = make_event(ARQ_EV_RX_CALL);
+    ev.session_id = 0x2C;
+    ev.compress = true;
+    strncpy(ev.remote_call, "REMOTE1", CALLSIGN_MAX_SIZE);
+    arq_fsm_dispatch(&sess, &ev);
+    TEST_ASSERT_EQUAL_INT(ARQ_CONN_ACCEPTING, sess.conn_state);
+    int ins = 0;
+    for (unsigned i = 0; i < fake_compression_negotiate_fake.call_count; i++)
+        if (fake_compression_negotiate_fake.arg0_history[i] == ARQ_NEG_CALL_IN)
+        {
+            ins++;
+            TEST_ASSERT_TRUE(fake_compression_negotiate_fake.arg3_history[i]);
+        }
+    TEST_ASSERT_EQUAL_INT(1, ins);
+
+    accept_until_fallback();
+    unsigned asked = fake_compression_negotiate_fake.call_count;
+    arq_fsm_dispatch(&sess, &ev);                      /* the same CALL again */
+    TEST_ASSERT_EQUAL_INT(ARQ_CONN_ACCEPTING, sess.conn_state);
+    for (unsigned i = asked; i < fake_compression_negotiate_fake.call_count; i++)
+        TEST_ASSERT_NOT_EQUAL(ARQ_NEG_CALL_IN, fake_compression_negotiate_fake.arg0_history[i]);
+
+    test_callbacks.compression_negotiate = NULL;
+    arq_fsm_set_callbacks(&test_callbacks);
+}
+
+/* The caller hears the answer in the ACCEPT, and once the car is up the
+ * negotiation is asked whether the session compresses (#506). */
+void test_accept_takes_the_compression_answer_and_the_session_asks_once_up(void)
+{
+    RESET_FAKE(fake_compression_negotiate);
+    fake_compression_negotiate_fake.return_val = false;
+    test_callbacks.compression_negotiate = fake_compression_negotiate;
+    arq_fsm_set_callbacks(&test_callbacks);
+
+    arq_event_t ev = make_event(ARQ_EV_APP_LISTEN);
+    arq_fsm_dispatch(&sess, &ev);
+    ev = make_event(ARQ_EV_APP_CONNECT);
+    strncpy(ev.remote_call, "DST1", CALLSIGN_MAX_SIZE);
+    arq_fsm_dispatch(&sess, &ev);
+
+    ev = make_event(ARQ_EV_RX_ACCEPT);
+    ev.session_id = sess.session_id;
+    ev.compress = true;
+    strncpy(ev.remote_call, "DST1", CALLSIGN_MAX_SIZE);
+    arq_fsm_dispatch(&sess, &ev);
+    TEST_ASSERT_EQUAL_INT(ARQ_CONN_CONNECTED, sess.conn_state);
+    bool in = false, up = false;
+    for (unsigned i = 0; i < fake_compression_negotiate_fake.call_count; i++)
+    {
+        if (fake_compression_negotiate_fake.arg0_history[i] == ARQ_NEG_ACCEPT_IN)
+        {
+            in = true;
+            TEST_ASSERT_TRUE(fake_compression_negotiate_fake.arg3_history[i]);
+        }
+        if (fake_compression_negotiate_fake.arg0_history[i] == ARQ_NEG_SESSION_UP)
+            up = true;
+    }
+    TEST_ASSERT_TRUE(in);
+    TEST_ASSERT_TRUE(up);
+
+    test_callbacks.compression_negotiate = NULL;
+    arq_fsm_set_callbacks(&test_callbacks);
 }
 
 /* Incoming CALL from LISTENING transitions to ACCEPTING */
@@ -1508,6 +1721,143 @@ void test_call_mfsk500_off_alternates_floor_and_control_mode(void)
     arq_conn.bw = 0;
 }
 
+/* arq:call_scanning (#807): the control mode, every 8th CALL on the
+ * bandwidth's floor, none of a wider caller's on the 500 Hz MFSK. */
+void test_call_scanning_carriers(void)
+{
+    arq_protocol_set_call_scanning(true);
+    sess.control_mode = FREEDV_MODE_DATAC16;
+    static const int bws[]    = { ARQ_BANDWIDTH_FULL_HZ, ARQ_BANDWIDTH_TACTICAL_HZ, ARQ_BANDWIDTH_NARROW_HZ };
+    static const int floors[] = { MERCURY_MODE_MFSK, MERCURY_MODE_MFSK, MERCURY_MODE_MFSK_N32 };
+    for (size_t b = 0; b < 3; b++) {
+        arq_conn.bw = bws[b];
+        for (int i = 0; i < 24; i++) {
+            sess.call_sends_done = i;
+            TEST_ASSERT_EQUAL_INT(i % 8 == 7 ? floors[b] : FREEDV_MODE_DATAC16, arq_call_carrier(&sess));
+        }
+        /* A station that transmits only MFSK: its floor every time. */
+        atomic_store(&arq_tx_mfsk_only, 1);
+        for (int i = 0; i < 24; i++) {
+            sess.call_sends_done = i;
+            TEST_ASSERT_EQUAL_INT(floors[b], arq_call_carrier(&sess));
+        }
+        atomic_store(&arq_tx_mfsk_only, 0);
+    }
+    arq_conn.bw = 0;
+}
+
+/* Runs an unanswered call to its end: the wait set after each CALL's end, in
+ * ms, into waits.  Returns the CALLs keyed. */
+static int run_unanswered_call(uint64_t *waits, int max)
+{
+    arq_protocol_set_call_max_s(0);
+    atomic_store(&arq_retry_stagger_ms, 0);
+    arq_event_t ev = make_event(ARQ_EV_APP_CONNECT);
+    snprintf(ev.remote_call, CALLSIGN_MAX_SIZE, "%s", "REMOTE1");
+    arq_fsm_dispatch(&sess, &ev);
+    int n = 0;
+    while (sess.conn_state == ARQ_CONN_CALLING && n < max) {
+        ev = make_event(ARQ_EV_TX_COMPLETE);
+        arq_fsm_dispatch(&sess, &ev);
+        waits[n++] = sess.deadline_ms - time_now_ms();
+        ev = make_event(ARQ_EV_TIMER_RETRY);
+        arq_fsm_dispatch(&sess, &ev);
+    }
+    atomic_store(&arq_retry_stagger_ms, ARQ_RETRY_STAGGER_MS_DEFAULT);
+    arq_protocol_set_call_max_s(ARQ_CALL_MAX_S_DEFAULT);
+    return n;
+}
+
+/* ...5 and 7 s apart in turn, but the floor CALL has the floor's wait before
+ * it as well as after it, or it meets a floor ACCEPT the caller did not
+ * catch (conn_bench asym:-4:-9, 24 of 40 calls lost).  And 16 CALLs at the
+ * default RETRIES, where 5 at this rate would be over in 45 s. */
+void test_call_scanning_cadence_and_count(void)
+{
+    uint64_t w[40];
+    arq_protocol_set_call_scanning(true);
+    arq_conn.bw = ARQ_BANDWIDTH_FULL_HZ;
+    TEST_ASSERT_EQUAL_INT(16, run_unanswered_call(w, 40));
+    for (int i = 0; i < 16; i++)
+        TEST_ASSERT_UINT64_WITHIN(50, i % 8 >= 6 ? 24000 : i % 2 ? 7000 : 5000, w[i]);
+    arq_conn.bw = 0;
+}
+
+/* A station that transmits only MFSK has no control-mode CALL to follow
+ * quickly: the floor's wait after every one, from the first (specs/connect,
+ * ConnectCarrier_scan_cmfsk). */
+void test_call_scanning_mfsk_only_cadence(void)
+{
+    uint64_t w[40];
+    arq_protocol_set_call_scanning(true);
+    atomic_store(&arq_tx_mfsk_only, 1);
+    arq_conn.bw = ARQ_BANDWIDTH_FULL_HZ;
+    int n = run_unanswered_call(w, 40);
+    atomic_store(&arq_tx_mfsk_only, 0);
+    arq_conn.bw = 0;
+    TEST_ASSERT_EQUAL_INT(16, n);
+    for (int i = 0; i < n; i++)
+        TEST_ASSERT_UINT64_WITHIN(50, 24000, w[i]);
+}
+
+/* The 16 CALLs are what a call may send; call_max_s (300 s) can end it first.
+ * Unanswered calls on a clock that runs through every keydown and wait, with
+ * the default cap and stagger: docs/TNC.md, "Calling a scanning gateway". */
+static int calls_in_airtime(const char *me, int bw, bool mfsk_only)
+{
+    arq_fsm_init(&sess);
+    snprintf(arq_conn.my_call_sign, CALLSIGN_MAX_SIZE, "%s", me);
+    sess.control_mode = FREEDV_MODE_DATAC16;
+    arq_conn.bw = bw;
+    atomic_store(&arq_tx_mfsk_only, mfsk_only ? 1 : 0);
+    arq_event_t ev = make_event(ARQ_EV_APP_CONNECT);
+    snprintf(ev.remote_call, CALLSIGN_MAX_SIZE, "%s", "REMOTE1");
+    arq_fsm_dispatch(&sess, &ev);
+    int n = 0;
+    while (sess.conn_state == ARQ_CONN_CALLING && n < 40) {
+        n++;
+        const arq_mode_timing_t *tm = arq_protocol_mode_timing(sess.call_carrier);
+        mock_set_uptime_ms(time_now_ms() + (uint64_t)(tm->frame_duration_s * 1000.0f));
+        ev = make_event(ARQ_EV_TX_COMPLETE);
+        arq_fsm_dispatch(&sess, &ev);
+        mock_set_uptime_ms(sess.deadline_ms);
+        ev = make_event(ARQ_EV_TIMER_RETRY);
+        arq_fsm_dispatch(&sess, &ev);
+    }
+    atomic_store(&arq_tx_mfsk_only, 0);
+    arq_conn.bw = 0;
+    return n;
+}
+
+void test_call_scanning_count_under_call_max_s(void)
+{
+    arq_protocol_set_call_scanning(true);
+    /* Either side of the retry stagger, which the callsigns' order decides. */
+    static const char *const me[] = { "A0AAA", "Z9ZZZ" };
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT_EQUAL_INT(16, calls_in_airtime(me[i], ARQ_BANDWIDTH_FULL_HZ, false));
+        TEST_ASSERT_EQUAL_INT(16, calls_in_airtime(me[i], ARQ_BANDWIDTH_NARROW_HZ, false));
+        TEST_ASSERT_EQUAL_INT(8, calls_in_airtime(me[i], ARQ_BANDWIDTH_FULL_HZ, true));
+        TEST_ASSERT_EQUAL_INT(5, calls_in_airtime(me[i], ARQ_BANDWIDTH_NARROW_HZ, true));
+    }
+}
+
+void test_call_scanning_yields_to_callint_and_longer_retries(void)
+{
+    uint64_t w[40];
+    arq_protocol_set_call_scanning(true);
+    arq_conn.bw = ARQ_BANDWIDTH_FULL_HZ;
+    atomic_store(&arq_callint_override_s, 10.0f);
+    atomic_store(&arq_call_retry_slots, 20);
+    int n = run_unanswered_call(w, 40);
+    atomic_store(&arq_callint_override_s, 0.0f);
+    atomic_store(&arq_call_retry_slots, ARQ_CALL_RETRY_SLOTS_DEFAULT);
+    arq_conn.bw = 0;
+    TEST_ASSERT_EQUAL_INT(21, n);
+    for (int i = 0; i < n; i++)
+        TEST_ASSERT_UINT64_WITHIN(50, 10000, w[i]);
+}
+
 /* A wider session connected on the 500 Hz MFSK keeps it as its floor, at
  * both ends: the caller from the ACCEPT's carrier, the callee from its own.
  * Connected on anything else, the floor is the bandwidth's. */
@@ -2009,9 +2359,11 @@ void test_disconnect_from_connected(void)
     /* Reset call counts to track disconnect-specific calls */
     RESET_FAKE(fake_send_tx_frame);
 
-    /* Disconnect, right after connecting: the caller's first round is still
-     * waiting for its answer, so the carousel holds the DISCONNECT until
-     * that exchange is over -- bounded by a drain deadline. */
+    /* Disconnect, right after connecting, with data of the caller's still
+     * queued: the carousel holds the DISCONNECT to deliver it -- bounded by
+     * a drain deadline.  (Nothing of its own, it no longer waits for the
+     * callee's answer: its application is gone, peer_direction_unread.) */
+    fake_tx_backlog_fake.return_val = 256;
     ev = make_event(ARQ_EV_APP_DISCONNECT);
     arq_fsm_dispatch(&sess, &ev);
     TEST_ASSERT_EQUAL_INT(ARQ_CONN_CONNECTED, sess.conn_state);
@@ -2140,13 +2492,33 @@ void test_redial_while_draining_ends_the_drain(void)
     TEST_ASSERT_EQUAL_STRING("DST2", sess.pending_connect_call);
 }
 
+/* Bytes the application has queued, as tx_backlog says and tx_read hands
+ * out: a backlog alone, with tx_read returning nothing, leaves the carousel
+ * opening empty blocks once a timer lets it send (build_round overruns). */
+static int g_queued;
+static int queued_backlog(void) { return g_queued; }
+static int queued_read(uint8_t *buf, size_t len)
+{
+    int n = (size_t)g_queued < len ? g_queued : (int)len;
+    memset(buf, 'D', (size_t)n);
+    g_queued -= n;
+    return n;
+}
+static void queue_bytes(int n)
+{
+    g_queued = n;
+    fake_tx_backlog_fake.custom_fake = queued_backlog;
+    fake_tx_read_fake.custom_fake = queued_read;
+}
+
 /* A DISCONNECT held to drain ends once the peer has been silent 120 s, not
  * at the end of the budget (148 s at the floor): nothing held is going to be
  * delivered (N3JXB -> VE4KLM, 1.9.22: nothing heard after the ACCEPT). */
 void test_drain_ends_when_the_peer_falls_silent(void)
 {
     goto_connected();
-    /* nothing queued: the caller's first round awaits its answer */
+    queue_bytes(256);   /* the caller's data, held to drain: with nothing of its
+                         * own it no longer waits (peer_direction_unread) */
 
     mock_set_uptime_ms(sess.car_last_rx_ms + 86000);   /* as on air: 86 s in */
     arq_event_t ev = make_event(ARQ_EV_APP_DISCONNECT);
@@ -2174,7 +2546,7 @@ void test_drain_ends_when_the_peer_falls_silent(void)
 void test_disconnect_during_a_slow_exchange_still_drains(void)
 {
     goto_connected();
-    /* nothing queued: the caller's first round awaits its answer */
+    queue_bytes(256);   /* the caller's data, held to drain */
     mock_set_uptime_ms(sess.car_last_rx_ms + 100000);
 
     arq_event_t ev = make_event(ARQ_EV_APP_DISCONNECT);
@@ -4530,6 +4902,10 @@ int main(void)
     RUN_TEST(test_connect_transitions_to_calling);
     RUN_TEST(test_connect_session_id_offers_nothing);
     RUN_TEST(test_connect_offer_is_the_session_ids_low_bit);
+    RUN_TEST(test_connect_carries_the_compression_offer_in_the_call);
+    RUN_TEST(test_caller_without_memory_for_the_models_closes_at_connect);
+    RUN_TEST(test_compression_offer_of_a_call_is_asked_once);
+    RUN_TEST(test_accept_takes_the_compression_answer_and_the_session_asks_once_up);
     RUN_TEST(test_call_retry_deadline_anchored_to_ptt_off);
     RUN_TEST(test_call_after_a_repeat_waits_out_a_floor_accept);
     RUN_TEST(test_incoming_call_transitions_to_accepting);
@@ -4547,6 +4923,11 @@ int main(void)
     RUN_TEST(test_repeat_on_control_mode_is_answered_on_the_floor);
     RUN_TEST(test_wide_caller_also_calls_on_the_500_hz_mfsk);
     RUN_TEST(test_call_mfsk500_off_alternates_floor_and_control_mode);
+    RUN_TEST(test_call_scanning_carriers);
+    RUN_TEST(test_call_scanning_cadence_and_count);
+    RUN_TEST(test_call_scanning_mfsk_only_cadence);
+    RUN_TEST(test_call_scanning_count_under_call_max_s);
+    RUN_TEST(test_call_scanning_yields_to_callint_and_longer_retries);
     RUN_TEST(test_connect_on_the_500_hz_mfsk_is_the_deep_floor);
     RUN_TEST(test_call_after_a_repeat_listens_on_the_floor_and_waits_for_a_frame);
     RUN_TEST(test_busy_detector_does_not_hold_a_call);

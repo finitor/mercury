@@ -124,6 +124,7 @@ static void psk_be_set_crc_seed(void *ctx, uint16_t seed, int accept_plain)
 }
 
 static int psk_be_rx_crc_seeded(void *ctx) { return mpsk_rx_seeded(((psk_modem_t *)ctx)->m); }
+static int psk_be_rx_symbols(void *ctx, float *iq, int cap) { return mpsk_rx_symbols(((psk_modem_t *)ctx)->m, iq, cap); }
 
 const modem_backend_t modem_backend_psk = {
     .name             = "psk",
@@ -148,4 +149,5 @@ const modem_backend_t modem_backend_psk = {
     .unsync           = psk_be_unsync,
     .set_crc_seed     = psk_be_set_crc_seed,
     .rx_crc_seeded    = psk_be_rx_crc_seeded,
+    .rx_symbols       = psk_be_rx_symbols,
 };

@@ -19,7 +19,7 @@ On the air it is Mercury: the plugin runs Mercury's own engine, built from the s
 
 ## Which Mercury it talks to
 
-The plugin is built from upstream's `mercuryv2` branch at `2e808f03`, 111 commits after Mercury 1.9.28.
+The plugin is built from upstream's `mercuryv2` branch at `3a1b4471`, 236 commits after Mercury 1.9.28.
 
 | The other station runs | Does it connect? |
 |---|---|
@@ -84,8 +84,9 @@ It has one setting, in Solo's plugin options: `bandwidth_hz`, which is `500`, `2
   stay within 500 Hz. Calls you place do follow Solo's bandwidth limit, and any limit under 2300 Hz gives a 500 Hz
   session.
 - **A broadcast is one short frame**, about 120 bytes, sent in the DATAC3 mode.
-- **No ping**, and no constellation or frame-by-frame list in Solo: you see the session, its mode and its
-  signal-to-noise ratio.
+- **No ping.**
+- **No constellation for the MFSK modes.** Solo plots the points of every other frame it receives in a session, the call
+  and the short replies included.
 - **Mercury's optional extras are off**, and Solo has no settings for them: encryption, the gateway beacon, receive
   diversity, the noise blanker and 64-QAM.
 - **One Mercury per running Solo.**
@@ -105,8 +106,8 @@ Windows, packing a zip and what the tests cover are in [`solo_plugin/README.md`]
 ## This fork and upstream
 
 What this fork adds lives in `solo_plugin/`, `.github/README.md` and `.github/workflows/solo-plugin.yml`. It also makes
-small changes to five of upstream's files, so that Mercury can run inside another program without opening its TCP ports;
-they are [listed here](../solo_plugin/README.md#changes-to-upstreams-files). Everything else is upstream's, and the fork
+small changes to some of upstream's files, so that Mercury can run inside another program without opening its TCP ports,
+and so that the plugin can read a received frame's constellation. None changes what Mercury sends. They are [listed here](../solo_plugin/README.md#changes-to-upstreams-files). Everything else is upstream's, and the fork
 follows [Rhizomatica/mercury](https://github.com/Rhizomatica/mercury) by merging its `mercuryv2` branch.
 
 Report problems with the plugin, or with Mercury in Solo, here. Problems with Mercury itself belong upstream.

@@ -173,6 +173,11 @@ static int ctl_get_freq_offset(void *ctx, float *hz)
     ctl_t *h = ctx;
     return h->last ? 0 : F->get_freq_offset(h->fdv, hz);
 }
+static int ctl_rx_symbols(void *ctx, float *iq, int cap)
+{
+    ctl_t *h = ctx;
+    return h->last ? P->rx_symbols(h->psk, iq, cap) : F->rx_symbols(h->fdv, iq, cap);
+}
 
 const modem_backend_t modem_backend_ctl = {
     .name             = "control",
@@ -202,4 +207,5 @@ const modem_backend_t modem_backend_ctl = {
     .set_crc_seed     = ctl_set_crc_seed,
     .rx_crc_seeded    = ctl_rx_crc_seeded,
     .get_freq_offset  = ctl_get_freq_offset,
+    .rx_symbols       = ctl_rx_symbols,
 };

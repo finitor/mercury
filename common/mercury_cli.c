@@ -53,7 +53,7 @@ void mercury_cli_print_usage(const char *prog)
     printf(" -k [rx_input_channel]      Capture input channel: left, right, or stereo. Default is left.\n");
     printf(" -i [device]                Radio Capture device id (eg: \"plughw:0,0\").\n");
     printf(" -o [device]                Radio Playback device id (eg: \"plughw:0,0\").\n");
-    printf(" -x [sound_system]          Sets the sound system or IO API to use: alsa, pulse, oss, coreaudio, aaudio, dsound, wasapi, hl2, shm, rtp, null, fifo or sock. Default is alsa on Linux, dsound on Windows.\n");
+    printf(" -x [sound_system]          Sets the sound system or IO API to use: auto, alsa, pulse, oss, coreaudio, aaudio, dsound, wasapi, hl2, shm, rtp, null, fifo or sock. Default is auto (tries available local backends, e.g. alsa, pulse, oss on Linux; wasapi then dsound on Windows).\n");
     printf("                            null, fifo and sock are developer/test backends; fifo uses raw s32le PCM at 8 kHz via -i/-o paths; sock is a framed, virtual-clock lockstep transport (MERCURY_AUDIO_SOCK=<path>).\n");
     printf("                            rtp exchanges the radio signal with hermes-radio-daemon as RTP multicast: -i <rx group>[,iface] (default 239.255.72.1,lo), -o <tx group> (default 239.255.72.2); PTT travels in the TX stream.\n");
     printf("                            hl2 uses a Hermes-Lite 2 on the network as radio and sound card: -i auto (the first that answers a broadcast) or -i <host>[:port]; set its frequency with -F (or [hl2] in the INI).\n");
@@ -89,6 +89,7 @@ void mercury_cli_print_usage(const char *prog)
 #endif
     printf(" -K                         List HAMLIB supported radio models.\n");
     printf(" -Q                         Test PTT: key the configured backend for one second, release it, and exit.\n");
+    printf(" -N                         Keep running when the sound card or radio fails to start (as the GUI does), so another device can be set from the UI; implied by -G. Default: exit with an error after 13 s.\n");
     printf(" -t                         Test TX mode.\n");
     printf(" -r                         Test RX mode.\n");
     printf(" -V                         Print version information and exit.\n");
@@ -128,7 +129,7 @@ int mercury_cli_parse(int argc, char **argv,
         return -1;
 
     const int mode_count = mercury_cli_mode_count();
-    const char *optstring = "hc:s:m:f:H:k:li:o:x:p:b:zvtrL:JP:R:U:A:C:SKWGQTVdF:";
+    const char *optstring = "hc:s:m:f:H:k:li:o:x:p:b:zvtrL:JP:R:U:A:C:SKWGQTVdF:N";
 
     memset(out, 0, sizeof(*out));
     cfg_set_defaults(&out->cfg);
@@ -222,6 +223,7 @@ int mercury_cli_parse(int argc, char **argv,
             break;
         case 'G':
             out->cfg.ui_enabled = true;
+            out->keep_on_audio_fail = true;   /* -G implies -N (#505) */
             break;
         case 'T':
             out->cfg.tls_enabled = true;
@@ -391,6 +393,9 @@ int mercury_cli_parse(int argc, char **argv,
             break;
         case 'J':
             out->log_file_jsonl = true;
+            break;
+        case 'N':
+            out->keep_on_audio_fail = true;
             break;
         case 'R':
             if (optarg)

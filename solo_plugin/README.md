@@ -23,7 +23,9 @@ plugins do.
 | Called while watching | A call addressed to us. Mercury has already decoded it when Solo hands over the radio |
 | CQ and group broadcasts | Mercury broadcast frames |
 | Bandwidth limit on a call we place | `BW500` for a limit under 2300 Hz, else the `bandwidth_hz` option |
-| Monitor and burst table | An entry when a session starts. The plugin reports no single frames |
+| Monitor and burst table | An entry when a session starts, and one for each frame decoded in it, with its mode, signal-to-noise ratio and constellation (none for the MFSK modes) |
+| Why a session ended | Worked out by the plugin, since Mercury says only `DISCONNECTED`. Where it can't tell, it gives no reason |
+| A signal coming in | A control frame or a call that Mercury's receivers have locked onto. Not data frames: Mercury doesn't show that lock |
 
 Solo shows the plugin as MercuryV2, with Mercury's version number. The plugin's own version, `PLUGIN_VERSION` in
 `Makefile`, names its releases. Its ID is `mercury`, which Solo's settings and
@@ -34,7 +36,7 @@ It keeps its state in globals, so a process can hold only one; a second is refus
 
 ## Build
 
-It needs a C compiler and GNU make. Solo's two ABI headers are in `solo_abi/`, copied from Solo 0.5.0. To build against
+It needs a C compiler and GNU make. Solo's ABI headers are in `solo_abi/`, copied from `engine/solo/` in Solo 0.17.0. To build against
 another Solo, give its checkout as `SOLO_DIR`, an absolute path or one relative to `solo_plugin/`.
 
     make -C solo_plugin                               # build, and install for this user
@@ -60,7 +62,8 @@ The bundle is then `solo_plugin/build-w64/mercury`. It needs only Windows' own D
 
 builds the bundle and runs two tests:
 
-- `test_events.c`: the event that tells Solo a session has started names the other station first, whichever side called.
+- `test_events.c`: what the plugin tells Solo. A session's start names the other station first, whichever side called; its
+  end has the right reason; each frame, the call and the short replies included, has its constellation.
 - `test_unload.c`: loads the plugin as Solo does, starts and stops it twice and unloads it. No Mercury thread may
   outlive the stop, or Solo crashes when it unloads the plugin.
 
@@ -109,6 +112,8 @@ The plugin is pinned to the upstream commit named in [`CHANGELOG.md`](CHANGELOG.
 | `common/mercury_engine.c` | A TCP port of -1 is kept, where any invalid port used to become the default | The plugin asks for no TCP ports |
 | `data_interfaces/tcp_interfaces.c` | `interfaces_init()` opens no listener for a negative port | Solo has its own ports, and Mercury's would clash with them or with a standalone Mercury |
 | `data_interfaces/tcp_interfaces.c`, `.h` | `tnc_set_host_event_cb()` passes each control-port line (`CONNECTED`, `DISCONNECTED` and so on) to the program Mercury runs in | Upstream's `host/mercury_host.h` takes commands, but the lines a TCP client would read go nowhere |
+| `modem/modem_backend.h`, `modem/modem.c`, `.h` | An optional `rx_symbols` for each codec, and `modem_get_rx_symbols()`: the constellation of the frame just decoded | Solo plots it, and nothing outside the modem code can reach it |
+| `modem/modem_freedv.c`, `modem_psk.c`, `modem_ctl.c`, `modem/freedv/freedv_api.c`, `.h`, `modem/psk/mpsk.c`, `.h` | The same, for the FreeDV, PSK and control codecs | They only copy out what was received |
 | `Makefile` | `solo-plugin` and `solo-plugin-clean` targets | Short for `make -C solo_plugin` |
 | `.gitignore` | The plugin's build folders | Keeps them out of commits |
 

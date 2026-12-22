@@ -1,5 +1,5 @@
 /* Pure-C ABI for runtime-loadable and statically-linked Solo DataPhy extensions
- * (docs/how-to-build-a-plugin.md, docs/crc-mask-plugin-abi-issue.md).
+ * (docs/how-to-build-a-plugin.md, docs/plugin-interop.md).
  *
  * Design rules:
  * - Strict C11/C++20 compatible ABI: no C++ STL types, exceptions, RTTI, or vtables.

@@ -31,11 +31,11 @@ ROOT       := ..
 
 # The plugin's own version, which names its releases (make-bundle.sh and the Solo
 # plugin workflow read it). Solo shows Mercury's version instead.
-PLUGIN_VERSION := 0.1.0
+PLUGIN_VERSION := 0.2.0
 
 # Solo's ABI headers: the copies in solo_abi/, or those of a Solo checkout.
 SOLO_DIR   ?=
-SOLO_INC   := $(if $(strip $(SOLO_DIR)),$(SOLO_DIR)/core,solo_abi)
+SOLO_INC   := $(if $(strip $(SOLO_DIR)),$(SOLO_DIR)/engine,solo_abi)
 
 # Where Solo looks for the user's plugins (Solo's app/options.cpp, default_plugin_dirs).
 ifeq ($(OS),Windows_NT)
@@ -155,6 +155,11 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/datalink_arq/arq_crypto.c \
 	$(ROOT)/datalink_arq/carousel.c \
 	$(ROOT)/datalink_arq/rs_erasure.c \
+	$(ROOT)/datalink_arq/car_comp.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7Enc.c \
+	$(ROOT)/datalink_arq/ppmd7/Ppmd7Dec.c \
+	$(ROOT)/audioio/audio_fallback.c \
 	$(ROOT)/datalink_broadcast/broadcast.c \
 	$(ROOT)/datalink_broadcast/kiss.c \
 	$(ROOT)/datalink_broadcast/bcast_file.c \

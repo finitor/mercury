@@ -82,6 +82,8 @@ typedef struct {
     int    (*peer_keyed)(void *ctx);
     /* The application's queue: take up to max bytes; how many are waiting. */
     size_t (*tx_read)(void *ctx, uint8_t *buf, size_t max);
+    /* Optional: of the last tx_read's bytes, the application's; 0: as many. */
+    size_t (*tx_read_app)(void *ctx);
     size_t (*tx_pending)(void *ctx);
     /* Bytes for the application, in order. */
     void   (*deliver)(void *ctx, const uint8_t *buf, size_t len);
@@ -160,6 +162,25 @@ enum { ANC_POLL, ANC_DONE, ANC_ROUND, ANC_REQ, ANC_PATTERN, ANC_BOTH, ANC_END };
 typedef struct {
     car_io_t io;
     bool     master;                /* the caller: the session's only timing master */
+    bool     comp;                  /* payload compression negotiated (#506): blocks
+                                     * carry a one-byte tag (0 stored, 1 compressed) and
+                                     * compress before their check; the peer's
+                                     * decompress after theirs */
+    void    *comp_cs;               /* the session's send model (car_comp) */
+    void    *comp_ds;               /* the session's receive model (car_comp) */
+    uint8_t *comp_buf;              /* the application's bytes read but not yet in
+                                     * a block (#506): a compressed block holds
+                                     * more of them than the wire does, and the
+                                     * window counts blocks, so the in-flight
+                                     * bytes must not fall with the compression */
+    size_t  comp_len, comp_pos;     /* ...how many, and how many are cut in */
+    int      comp_run;              /* blocks in a row that went stored (sender): past
+                                     * 2, the next are cut full-size and stored, the
+                                     * model fed without encoding, and every 8th
+                                     * is encoded again to see if the payload turned
+                                     * compressible */
+    uint8_t *comp_app;              /* the peer's decompressed bytes: as many as
+                                     * a block may carry (CAR_COMP_READ_MAX) */
     bool     idle;                  /* nothing in flight either way */
     int      rx_level;              /* what the payload decoder is bound to */
     int      snr_level;             /* where the SNR measured here starts the peer */
@@ -176,6 +197,13 @@ typedef struct {
     float    snr_last;              /* ...and its latest reading */
     uint64_t snr_ms;                /* ...and when it came */
     bool     snr_valid;
+    float    snr_move;              /* how far a data frame's reading moves
+                                     * from the one before, smoothed (dB) */
+    float    snr_data_last;         /* ...the reading before, */
+    int      snr_data_mode;         /* ...its mode (-1: none) */
+    uint8_t  snr_moves;             /* ...and how many moves it has seen */
+    float    fade_db;               /* the last MFSK data frame's in-frame SNR
+                                     * spread (dB), 0 unknown (car_note_fade) */
     uint64_t deadline[CAR_NTIMERS]; /* 0 = disarmed */
     uint64_t last_carrier_ms;       /* the peer was last heard on the air */
     uint64_t heard_ms;              /* ...last decoded: a frame or a pattern */
@@ -427,6 +455,16 @@ bool car_slot_reserved(const car_t *m, uint64_t start, uint64_t end);
 void car_set_nav_ms(uint32_t ms);
 void car_set_short_rung(bool on);   /* small backlogs on the shortest rung (default on) */
 void car_set_rung7(bool on);        /* ask for rung 7, 64-QAM ([arq] rung7, default off) */
+void car_set_steady_climb(bool on); /* rx: climbs on a steady link ([arq] steady_climb, default off) */
+/* The in-frame SNR spread of the frame car_on_frame is about to take
+ * (modem_backend_t.rx_fade_db; 0 unknown). */
+void car_note_fade(car_t *c, int mode, bool control, float fade_db);
+void car_set_deaf_mfsk_keep(bool on); /* a deaf receiver keeps an MFSK rung that delivers ([arq] deaf_mfsk_keep, off) */
+/* Payload compression (#506): on, blocks compress before their check and the
+ * peer's decompress after theirs (the negotiation said yes).  Off frees the
+ * models.  The backend is car_comp (PPMd7), always built. */
+size_t car_drop_unopened(car_t *c);     /* CLEANTXBUFFER: the bytes held for compression that no block took; dropped, counted */
+bool car_set_comp(car_t *c, bool on);   /* false: turning it on ran out of memory, and the car has failed (car_failed) */
 /* The longest keydown this station keys, in ms (0: the protocol's 30 s
  * round); rounds it accepts stay at 30 s (arq:max_keydown_s, #445).  A
  * session takes it at car_init unless its car_io_t sets one. */
@@ -468,11 +506,12 @@ bool     car_linger_slot(const car_t *c, uint64_t now, const uint8_t *bytes, siz
 uint32_t car_keydown_ms(int mode);
 /* The callee whose application has hung up while its DISCONNECT waits for
  * its data to be acknowledged: car_wish_end() makes its polls say so (type
- * 3, M_END) once it has all of the caller's.  The caller, with all of the
- * callee's, then ends the session itself (car_on_frame returns true).
+ * 3, M_END).  The caller, with all of the callee's, then ends the session
+ * itself (car_on_frame returns true), whatever it still has to send.
  * On the caller, car_wish_end() marks its application hung up (hung_up): the
  * ack it owes the callee goes at once, as an M_END that opens no slot, and
- * its DISCONNECT follows (#585). */
+ * its DISCONNECT follows (#585).  Either end, once hung up, stops asking for
+ * the peer's data: no one is left to read it (car_is_drained). */
 enum { CAR_END_NONE, CAR_END_WISH, CAR_END_SLOT };
 void     car_wish_end(car_t *c);
 /* This end has delivered data of the peer's that no poll of its own has
@@ -505,6 +544,13 @@ uint64_t car_answer_due_ms(const car_t *c, uint64_t keyed_by);
  * frame the callee's keyed over the caller in 4-12 of 60 at 3-12 dB (#629
  * review). */
 uint32_t car_unsensed_round_ms(const car_t *c);
+/* The callee: when a keydown of the caller's I decoded a frame of ends, the
+ * frame having said more of it follows (its frames left, or the round a poll
+ * carried) -- whether or not anything senses the rest: at the floor on air no
+ * decoder held sync on either of two MFSK frames, the first decoded, and the
+ * ABORT's DISCONNECT keyed 5.9 s into the second.  0 when no such keydown is
+ * anchored, my slot after it already begun, or for the caller. */
+uint64_t car_peer_keydown_until(const car_t *c);
 /* The longest keydown the peer can make, at any rung of this session's
  * bandwidth (lead, round and tail included).  The blind bound of the
  * ABORT's out-of-turn key: at the floor nothing

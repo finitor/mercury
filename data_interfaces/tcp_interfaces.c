@@ -589,6 +589,9 @@ static bool single_int_word(const char *word, long *out)
  * against the previous callsign.  False until a MYCALL says otherwise, so a
  * callsign set only in the ini is not checked, as before. */
 static atomic_bool mycall_cannot_call = false;
+
+/* How long MYCALL's OK waits for the ARQ layer to take the callsigns. */
+#define MYCALL_APPLY_WAIT_MS 1000
 static bool callsign_encodable(const char *call, size_t max_len)
 {
     size_t n = strlen(call);
@@ -813,6 +816,17 @@ static void execute_control_command(char *buffer)
                          CALLSIGN_MAX_SIZE, "%s", tok);
         }
 
+        /* The callsigns reach the ARQ layer through its command queue, but a
+         * host takes OK and REGISTERED to mean they are set: Pat and the
+         * tests ask CWID right after, and its answer needs the callsign.
+         * Answered first, that CWID read the previous one, empty at startup,
+         * and said OFF (#818).  Bounded: a command thread held up by
+         * something else delays the reply by at most this much, and then it
+         * goes out as before. */
+        if (!arq_wait_tcp_cmds_handled(MYCALL_APPLY_WAIT_MS))
+            HLOGW("tcp-ctl", "MYCALL %s: answered before the ARQ layer applied it "
+                  "(no reply from its command thread in %d ms)",
+                  primary_call, MYCALL_APPLY_WAIT_MS);
         tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
 
         /* REGISTERED is emitted here, on this thread, rather than from the ARQ
@@ -1072,10 +1086,22 @@ static void execute_control_command(char *buffer)
         return;
     }
 
-    if (command_args(buffer, "COMPRESSION"))
+    const char *comp = command_args(buffer, "COMPRESSION");
+    if (comp)
     {
-        /* No-op, with any argument: hosts send it at start ("COMPRESSION 1"
-         * from BPQ32).  "COMPRESSIONX" is not the command. */
+        /* VARA's: OFF, or TEXT (ON is the same) or FILES, one coder here for
+         * both.  From the next CONNECT, for both directions of the session;
+         * a call we answer follows its caller's.  Any other argument is OK
+         * and changes nothing: hosts send it at start ("COMPRESSION 1" from
+         * BPQ32).  "COMPRESSIONX" is not the command. */
+        char arg[8] = "", extra[2] = "";
+        if (sscanf(comp, " %7s %1s", arg, extra) == 1)
+        {
+            if (!strcmp(arg, "OFF"))
+                arq_compression_set_host(false);
+            else if (!strcmp(arg, "ON") || !strcmp(arg, "TEXT") || !strcmp(arg, "FILES"))
+                arq_compression_set_host(true);
+        }
         tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
         return;
     }
@@ -1551,11 +1577,22 @@ static void execute_control_command(char *buffer)
         return;
     }
 
-    /* CWID ON|OFF: Pat sends CWID ON after PUBLIC ON at every VARA HF
-     * start, without waiting for the answer.  Mercury sends no CW ID and no
-     * periodic ID: a CALL or CQ carries the sending station's callsign, other
-     * frames do not (arq_protocol.h).  Accepted so the host's init does not
-     * fail, and ON says so in the log.  The argument in either case. */
+    /* CWID ON|OFF: the station ID (#754, STATION-ID-PLAN.md).  Pat sends
+     * CWID ON after PUBLIC ON at every VARA HF start, without waiting for the
+     * answer.  Not a CW ID: a station message with the callsign in ASCII,
+     * before a call and after a session.  It acts only with [arq] station_id
+     * = allow (the default); disabled never sends one and always_on always
+     * does.  OK in every case, so the host's init does not change.
+     *
+     * A bare CWID asks whether Mercury will send it: CWID ON or CWID OFF,
+     * from the setting, the host's last CWID and a MYCALL that fits the ID
+     * (1-13 characters).  A host drops its own ID only on CWID ON. */
+    if (!strcmp(buffer, "CWID"))
+    {
+        const char *line = arq_station_id_query() ? "CWID ON\r" : "CWID OFF\r";
+        tcp_write(CTL_TCP_PORT, (uint8_t *)line, strlen(line));
+        return;
+    }
     if (command_args(buffer, "CWID"))
     {
         char words[CMD_MAX_WORDS][ARQ_EVENT_TEXT_MAX];
@@ -1565,8 +1602,10 @@ static void execute_control_command(char *buffer)
             reply_wrong(received);
             return;
         }
-        if (!strcasecmp(words[1], "ON"))
-            HLOGI("tcp-ctl", "CWID ON: Mercury sends no CW ID");
+        bool on = !strcasecmp(words[1], "ON");
+        arq_station_id_host(on);
+        HLOGI("tcp-ctl", "CWID %s: the station ID is %s", on ? "ON" : "OFF",
+              arq_station_id_query() ? "on" : "off");
         tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
         return;
     }
@@ -1924,6 +1963,11 @@ static void close_ctl_client(int *ctl_client_fd, int *data_client_fd, bool notif
     /* ENCRYPT OFF is the leaving client's: the next one, or the host program,
      * starts with encryption as the station's [crypto] says (#410 review). */
     (void)arq_crypto_set_client_off(false);
+    arq_compression_set_host(true);
+    /* CWID ON is the leaving client's too: the next one gets no ID, and no
+     * IDSENT or IDHEARD, until it asks ([arq] station_id = always_on is
+     * the station's, kept apart in the ARQ, #754 review). */
+    arq_station_id_host(false);
     atomic_store(&ctl_client_local, false);
     /* The monitor runs nine extra decoders; a host that crashed or exited
      * must not leave them spinning until the modem restarts.  Clear it on the
@@ -1960,6 +2004,8 @@ static bool host_release_tnc(void)
     if (!atomic_exchange(&host_holds_tnc, false))
         return false;
     (void)arq_crypto_set_client_off(false);   /* as close_ctl_client */
+    arq_compression_set_host(true);
+    arq_station_id_host(false);
     modem_set_monitor_enabled(false);
     arq_cmd_msg_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -1985,7 +2031,10 @@ int tnc_host_command(const char *line)
         pthread_mutex_unlock(&host_tnc_lock);
         return -2;
     }
-    atomic_store(&host_holds_tnc, true);
+    /* The host taking a free slot starts without CWID ON, as a TCP client
+     * does: whoever held it last may have left it on. */
+    if (!atomic_exchange(&host_holds_tnc, true))
+        arq_station_id_host(false);
     unsigned wrong = atomic_load(&wrong_replies);
     execute_control_command(buf);
     bool refused = atomic_load(&wrong_replies) != wrong;
@@ -2200,6 +2249,8 @@ void *arq_reactor_thread(void *port)
                      * queued to the command thread could run after its
                      * ENCRYPT OFF, and undo it (#410 review). */
                     (void)arq_crypto_set_client_off(false);
+                    arq_compression_set_host(true);
+                    arq_station_id_host(false);
                     atomic_store(&ctl_client_local, fd_is_loopback(fd));
                     ctl_client = fd;
                     cli_ctl_sockfd = fd;
@@ -3277,6 +3328,23 @@ void tnc_send_cleantxbuffer(bool dropped_any)
         HLOGW("tcp-ctl", "Error queuing CLEANTXBUFFER reply");
 }
 
+/* Station ID (#754), only to a host that sent CWID ON (arq.c). */
+void tnc_send_idsent(const char *call)
+{
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "IDSENT %s\r", call ? call : "");
+    if (tnc_queue_line(buffer) < 0)
+        HLOGW("tcp-ctl", "Error queuing IDSENT message");
+}
+
+void tnc_send_idheard(const char *call, int snr_db)
+{
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "IDHEARD %s %d\r", call ? call : "", snr_db);
+    if (tnc_queue_line(buffer) < 0)
+        HLOGW("tcp-ctl", "Error queuing IDHEARD message");
+}
+
 /* TNC notification callbacks registered into the ARQ layer.  Decouples ARQ
  * from this file: ARQ calls arq_tnc_send_*(), which dispatch here. */
 static const arq_tnc_callbacks_t g_arq_tnc_cbs = {
@@ -3291,6 +3359,8 @@ static const arq_tnc_callbacks_t g_arq_tnc_cbs = {
     .send_crypto_status = tnc_send_crypto_status,
     .send_bitrate       = tnc_send_bitrate_progress,
     .send_cleantxbuffer = tnc_send_cleantxbuffer,
+    .send_idsent        = tnc_send_idsent,
+    .send_idheard       = tnc_send_idheard,
 };
 
 void tnc_send_sn(float snr)
