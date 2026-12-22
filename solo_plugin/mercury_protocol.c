@@ -64,6 +64,8 @@
  * the floor. A call that never began says nothing at all. */
 #define MERCURY_ENDING_MAX     (60 * MERCURY_RATE_HZ)
 #define MERCURY_CALL_END_MAX   (2 * MERCURY_RATE_HZ)
+/* From a call's end to the session it starts, as Solo's audio counts it: a frame older than this was something else. */
+#define MERCURY_CALL_AGE_MAX   (2 * MERCURY_RATE_HZ)
 
 typedef struct {
     int    mode;
@@ -78,7 +80,7 @@ typedef struct {
     double snr_db;
     bool   has_cfo;
     double cfo_hz;
-    int    n_symbols;   /* the constellation, for a plot; none for MFSK and PSK3 */
+    int    n_symbols;   /* the constellation, for a plot; none for MFSK */
     float  symbols[2 * MODEM_RX_SYMBOLS_MAX];
 } MercuryBurst;
 
@@ -146,6 +148,9 @@ typedef struct {
     int               burst_head;
     int               burst_count;
     MercuryBurst      popped;
+    MercuryBurst      stray;        /* the last frame heard outside a session: a call, if one of ours comes of it */
+    bool              stray_held;
+    int64_t           stray_at;
     bool              notices_on;
     SoloProtocolNotice notices[MERCURY_NOTICE_CAP];
     int               notice_head;
@@ -257,6 +262,26 @@ static void note_bitrate(MercuryProtoState *st, unsigned level)
     slot->level  = level;
 }
 
+static void push_burst_locked(MercuryProtoState *st, const MercuryBurst *b)
+{
+    if (st->burst_count >= MERCURY_BURST_CAP) {
+        st->burst_head = (st->burst_head + 1) % MERCURY_BURST_CAP;
+        --st->burst_count;
+    }
+    st->bursts[(st->burst_head + st->burst_count++) % MERCURY_BURST_CAP] = *b;
+}
+
+/* A session came up while Solo only listened: the frame just heard was the call that started it. Solo asks for it before it
+ * hands us the radio. */
+static void note_call(MercuryProtoState *st)
+{
+    pthread_mutex_lock(&st->ev_lock);
+    if (st->stray_held && st->samples - st->stray_at <= MERCURY_CALL_AGE_MAX)
+        push_burst_locked(st, &st->stray);
+    st->stray_held = false;
+    pthread_mutex_unlock(&st->ev_lock);
+}
+
 static void note_frame(MercuryProtoState *st, double snr_db, bool has_cfo, double cfo_hz)
 {
     const char *mode = "MercuryV2-control";
@@ -270,18 +295,16 @@ static void note_frame(MercuryProtoState *st, double snr_db, bool has_cfo, doubl
     st->heard     = true;
     st->heard_at  = st->samples;
     st->just_read = true;
-    if (!st->up && !st->calling)
-        return;  /* not known to be for us */
-    if (st->burst_count >= MERCURY_BURST_CAP) {
-        st->burst_head = (st->burst_head + 1) % MERCURY_BURST_CAP;
-        --st->burst_count;
-    }
-    MercuryBurst *b = &st->bursts[(st->burst_head + st->burst_count++) % MERCURY_BURST_CAP];
+    MercuryBurst *b = &st->stray;
     snprintf(b->mode, sizeof(b->mode), "%s", mode);
     b->snr_db  = snr_db;
     b->has_cfo = has_cfo;
     b->cfo_hz  = cfo_hz;
     b->n_symbols = modem_get_rx_symbols(b->symbols, MODEM_RX_SYMBOLS_MAX);  /* we are on the decoder's thread */
+    st->stray_at   = st->samples;
+    st->stray_held = !st->up && !st->calling;  /* not known to be for us */
+    if (!st->stray_held)
+        push_burst_locked(st, b);
 }
 
 /* The core counts a byte when it leaves the queue to be sent. Solo's `tx_bytes` are those the peer has acknowledged:
@@ -751,6 +774,7 @@ static void mercury_proto_probe_idle(void *state, const double *rx_8k, size_t n_
 
     if (arq_session_active()) {
         st->probe_hit = true;
+        note_call(st);
         if (out) {
             out->crc_verified    = 1;
             out->addressed_to_me = 1;

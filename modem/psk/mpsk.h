@@ -74,6 +74,11 @@ int  mpsk_rx(mpsk_t *m, const int16_t *in, int n, uint8_t *frame, int *found, fl
 void mpsk_set_crc_seed(mpsk_t *m, uint16_t seed, int accept_plain);
 int  mpsk_rx_seeded(const mpsk_t *m);
 
+/* The last decoded frame's data symbols: up to cap differential products as
+ * interleaved re, im, their mean size 1, turned to stand on the QPSK
+ * diagonals.  Returns how many. */
+int  mpsk_rx_symbols(const mpsk_t *m, float *iq, int cap);
+
 int mpsk_debug_codeword(mpsk_t *m, uint8_t *frame, uint8_t *cwout);
 const float *mpsk_debug_llr(const mpsk_t *m);
 int mpsk_debug_lock(const mpsk_t *m, int off, double *chi);

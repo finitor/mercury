@@ -6,6 +6,7 @@
 #include "mercury_protocol.c"
 
 #include "modem_freedv.h"
+#include "modem_psk.h"
 
 static int failures = 0;
 
@@ -91,10 +92,37 @@ static void arrivals(void)
     }
 }
 
-/* A frame's points, from the demodulator to Solo: on its mode's grid, whose levels are unit x (1, 3 ...). */
-static void constellation(const char *what, int mode, double unit)
+/* A frame heard outside a session is reported only once it turns out to have been a call to us. */
+static void call_heard(void)
 {
-    const modem_backend_t *be = &modem_backend_freedv;
+    static MercuryProtoState st = {.magic = MERCURY_PROTO_MAGIC};
+    pthread_mutex_init(&st.ev_lock, NULL);
+    note_call(&st);
+    const bool none = st.burst_count == 0;
+    note_frame(&st, 7.0, false, 0.0);
+    const bool kept = st.burst_count == 0;
+    st.samples += MERCURY_RATE_HZ / 10;
+    note_call(&st);
+    note_call(&st);
+    const bool told = st.burst_count == 1 && st.bursts[0].snr_db == 7.0;
+    note_frame(&st, 8.0, false, 0.0);
+    st.samples += MERCURY_CALL_AGE_MAX + 1;
+    note_call(&st);
+    const bool stale = st.burst_count == 1;
+    st.up = true;
+    note_frame(&st, 9.0, false, 0.0);
+    note_call(&st);
+    const bool session = st.burst_count == 2;
+    const int ok = none && kept && told && stale && session;
+    printf("%s: the call's own frame: nothing yet %d, kept back %d, told once %d, not an old one %d, one in a session once %d\n",
+           ok ? "ok" : "FAIL", none, kept, told, stale, session);
+    if (!ok)
+        failures++;
+}
+
+/* A frame's points, from the demodulator to Solo: on its mode's grid, whose levels are unit x (1, 3 ...). */
+static void constellation(const char *what, const modem_backend_t *be, int mode, double unit)
+{
     void *tx = be->open(mode), *rx = be->open(mode);
     be->configure(tx, 1, 0);
     be->configure(rx, 1, 0);
@@ -132,9 +160,12 @@ static void constellation(const char *what, int mode, double unit)
 
 int main(void)
 {
-    constellation("QPSK", FREEDV_MODE_DATAC1, sqrt(0.5));
-    constellation("16QAM", FREEDV_MODE_QAM16C2, sqrt(0.1));
-    constellation("64QAM", FREEDV_MODE_QAM64C2, sqrt(1.0 / 42.0));
+    constellation("QPSK", &modem_backend_freedv, FREEDV_MODE_DATAC1, sqrt(0.5));
+    constellation("16QAM", &modem_backend_freedv, FREEDV_MODE_QAM16C2, sqrt(0.1));
+    constellation("64QAM", &modem_backend_freedv, FREEDV_MODE_QAM64C2, sqrt(1.0 / 42.0));
+    constellation("the short control frame", &modem_backend_psk, MERCURY_MODE_PSKC, sqrt(0.5));
+    constellation("PSK3", &modem_backend_psk, MERCURY_MODE_PSK3, sqrt(0.5));
+    call_heard();
     ends();
     arrivals();
     expect("CONNECTED N0AAA N0BBB 2300", "N0AAA", "CONNECTED N0BBB N0AAA 2300");         /* we called */

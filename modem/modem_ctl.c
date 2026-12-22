@@ -176,7 +176,7 @@ static int ctl_get_freq_offset(void *ctx, float *hz)
 static int ctl_rx_symbols(void *ctx, float *iq, int cap)
 {
     ctl_t *h = ctx;
-    return h->last ? 0 : F->rx_symbols(h->fdv, iq, cap);
+    return h->last ? P->rx_symbols(h->psk, iq, cap) : F->rx_symbols(h->fdv, iq, cap);
 }
 
 const modem_backend_t modem_backend_ctl = {

@@ -75,6 +75,7 @@ struct mpsk {
     double best;
     float *llr; uint8_t *cw;
     uint16_t seed; int accept_plain, seeded;
+    int nsy; float sy[2 * MPSK_MAXC * 400];   /* the last good frame's symbols */
 };
 
 /* Gray QPSK: v = 2 b0 + b1. */
@@ -434,6 +435,32 @@ void mpsk_rx_reset(mpsk_t *m)
 
 #define ZI(a, c, i) (m->a[c][(i) & m->zmask])
 
+/* Keep a good frame's data products for mpsk_rx_symbols. */
+static void keep_symbols(mpsk_t *m, double complex ds[MPSK_MAXC][400])
+{
+    const double complex turn = (1.0 + I) * sqrt(0.5);   /* CST stands on the axes */
+    m->nsy = 0;
+    for (int c = 0; c < m->lv->nc; c++)
+        for (int k = 1; k < m->lv->nsym; k++) {
+            if (m->cell[c][k] < 0) continue;
+            double complex v = ds[c][k] * turn;
+            m->sy[2 * m->nsy] = (float)creal(v);
+            m->sy[2 * m->nsy + 1] = (float)cimag(v);
+            m->nsy++;
+        }
+}
+
+int mpsk_rx_symbols(const mpsk_t *m, float *iq, int cap)
+{
+    int n = m->nsy < cap ? m->nsy : cap;
+    for (int i = 0; i < n; i++) {
+        int k = (int)((int64_t)i * m->nsy / n);
+        iq[2 * i] = m->sy[2 * k];
+        iq[2 * i + 1] = m->sy[2 * k + 1];
+    }
+    return n < 0 ? 0 : n;
+}
+
 /* Decode the frame starting at z index T.  1 with frame[] filled and its CRC
  * good (seeded or, if allowed, plain). */
 static int decode_at(mpsk_t *m, int64_t T, uint8_t *frame, float *snr_db)
@@ -511,9 +538,11 @@ static int decode_at(mpsk_t *m, int64_t T, uint8_t *frame, float *snr_db)
     if (pcc != m->ldpc.NumberParityBits) return 0;
     uint16_t crc = freedv_gen_crc16(frame, m->nbytes - 2);
     uint16_t got = (uint16_t)(frame[m->nbytes - 2] << 8 | frame[m->nbytes - 1]);
-    if (m->seed && (uint16_t)(crc ^ m->seed) == got) { m->seeded = 1; return 1; }
-    if ((!m->seed || m->accept_plain) && crc == got) { m->seeded = 0; return 1; }
-    return 0;
+    if (m->seed && (uint16_t)(crc ^ m->seed) == got) m->seeded = 1;
+    else if ((!m->seed || m->accept_plain) && crc == got) m->seeded = 0;
+    else return 0;
+    keep_symbols(m, ds);
+    return 1;
 }
 
 /* One receiver sample (z index j) arrived: its products, and the search at
