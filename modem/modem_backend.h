@@ -111,6 +111,11 @@ struct modem_backend {
      * sample-clock error shifts the band's centre by).  Optional
      * (null-checked); returns 0 when the backend has no estimate. */
     int   (*get_freq_offset)(void *ctx, float *hz);
+
+    /* The constellation of the frame rawdata_rx last returned: up to `cap`
+     * symbols as interleaved re, im.  Returns how many.  Optional
+     * (null-checked); 0 when the backend has none. */
+    int   (*rx_symbols)(void *ctx, float *iq, int cap);
 };
 
 static inline bool modem_codec_valid(const modem_codec_t *c)

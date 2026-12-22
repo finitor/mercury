@@ -752,6 +752,26 @@ static void note_rx_freq_offset(const modem_codec_t *codec)
     atomic_store(&g_rx_foff_ms, now ? now : 1);
 }
 
+/* --- Constellation of the last frame this thread decoded (modem.h) --- */
+static _Thread_local float g_rx_symbols[2 * MODEM_RX_SYMBOLS_MAX];
+static _Thread_local int   g_rx_symbols_n;
+
+/* Caller holds the codec instance's lock. */
+static void note_rx_symbols(const modem_codec_t *codec)
+{
+    g_rx_symbols_n = codec->be->rx_symbols
+                         ? codec->be->rx_symbols(codec->ctx, g_rx_symbols, MODEM_RX_SYMBOLS_MAX) : 0;
+}
+
+int modem_get_rx_symbols(float *iq, int cap)
+{
+    int n = g_rx_symbols_n < cap ? g_rx_symbols_n : cap;
+    if (!iq || n <= 0)
+        return 0;
+    memcpy(iq, g_rx_symbols, sizeof(float) * 2u * (size_t)n);
+    return n;
+}
+
 /* Carousel session seed (see arq_modem_set_crc_seed_fn).  While set, HARQ is
  * off: consecutive carousel frames are different codewords, never copies. */
 static _Atomic bool g_crc_seed_active = false;
@@ -3433,6 +3453,8 @@ static void rx_decoder_consume_chunk(rx_decoder_state_t *state,
             publish_link_bitrate(&state->codec, state->mode);
             note_rx_freq_offset(&state->codec);
         }
+        if (nbytes_out > 0)
+            note_rx_symbols(&state->codec);
         if (nin > 0)
         {
             state->demod_count -= nin;

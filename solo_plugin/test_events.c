@@ -5,6 +5,8 @@
  * Usage: test_events   (make -C solo_plugin check) */
 #include "mercury_protocol.c"
 
+#include "modem_freedv.h"
+
 static int failures = 0;
 
 static void expect(const char *from_tnc, const char *my_call, const char *want)
@@ -89,8 +91,50 @@ static void arrivals(void)
     }
 }
 
+/* A frame's points, from the demodulator to Solo: on its mode's grid, whose levels are unit x (1, 3 ...). */
+static void constellation(const char *what, int mode, double unit)
+{
+    const modem_backend_t *be = &modem_backend_freedv;
+    void *tx = be->open(mode), *rx = be->open(mode);
+    be->configure(tx, 1, 0);
+    be->configure(rx, 1, 0);
+    const int bytes = be->bits_per_frame(tx) / 8, room = 4 * be->n_tx_samples(tx) + 32000;
+    int16_t *air = calloc((size_t)room, sizeof(*air));
+    uint8_t *frame = calloc((size_t)bytes, 1u), *got = calloc((size_t)bytes + 64u, 1u);
+    for (int i = 0; i < bytes - 2; ++i)
+        frame[i] = (uint8_t)(i * 37 + 11);
+    const uint16_t crc = freedv_gen_crc16(frame, bytes - 2);
+    frame[bytes - 2] = (uint8_t)(crc >> 8);
+    frame[bytes - 1] = (uint8_t)crc;
+    int n = 4000;
+    n += be->preamble_tx(tx, air + n);
+    n += be->rawdata_tx(tx, air + n, frame);
+    n += be->postamble_tx(tx, air + n);
+    int count = 0;
+    static float iq[2 * MODEM_RX_SYMBOLS_MAX];
+    for (int at = 0, nin; count == 0 && at + (nin = be->nin(rx)) <= room && (nin > 0 || at == 0); at += nin)
+        if (be->rawdata_rx(rx, got, air + at) > 0)
+            count = be->rx_symbols(rx, iq, MODEM_RX_SYMBOLS_MAX);
+    /* 1 when every point sits on the grid, 0 when they are anywhere: Mercury clips its 16QAM hard, which smears it. */
+    double grid = 0.0;
+    for (int i = 0; i < 2 * count; ++i)
+        grid -= cos(acos(-1.0) * iq[i] / unit) / (2 * count);
+    const int ok = count > 100 && grid > 0.15;
+    printf("%s: %s: %d points, %.2f on the grid\n", ok ? "ok" : "FAIL", what, count, grid);
+    if (!ok)
+        failures++;
+    be->close(tx);
+    be->close(rx);
+    free(air);
+    free(frame);
+    free(got);
+}
+
 int main(void)
 {
+    constellation("QPSK", FREEDV_MODE_DATAC1, sqrt(0.5));
+    constellation("16QAM", FREEDV_MODE_QAM16C2, sqrt(0.1));
+    constellation("64QAM", FREEDV_MODE_QAM64C2, sqrt(1.0 / 42.0));
     ends();
     arrivals();
     expect("CONNECTED N0AAA N0BBB 2300", "N0AAA", "CONNECTED N0BBB N0AAA 2300");         /* we called */

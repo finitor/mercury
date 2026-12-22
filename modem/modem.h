@@ -154,6 +154,12 @@ float modem_get_tx_peak_dbfs(void);
 // one.  Either pointer may be NULL.
 bool modem_get_rx_freq_offset(float *hz, uint64_t *age_ms);
 
+// The constellation of the frame this thread decoded last: up to `cap`
+// symbols as interleaved re, im.  For a callback the decoder makes about that
+// frame; 0 on any other thread, and for a codec without one.
+#define MODEM_RX_SYMBOLS_MAX 512
+int modem_get_rx_symbols(float *iq, int cap);
+
 // --- ATU tuning carrier (host "TUNE" command) ---
 // Key the transmitter and emit a steady ~1 kHz tone so an antenna tuner can
 // find a match, VARA-style. `dbfs` is the absolute level at the sound card in

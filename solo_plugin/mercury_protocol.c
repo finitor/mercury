@@ -78,6 +78,8 @@ typedef struct {
     double snr_db;
     bool   has_cfo;
     double cfo_hz;
+    int    n_symbols;   /* the constellation, for a plot; none for MFSK and PSK3 */
+    float  symbols[2 * MODEM_RX_SYMBOLS_MAX];
 } MercuryBurst;
 
 /* The speed level a decoder thread announced for the frame it is about to report. */
@@ -279,6 +281,7 @@ static void note_frame(MercuryProtoState *st, double snr_db, bool has_cfo, doubl
     b->snr_db  = snr_db;
     b->has_cfo = has_cfo;
     b->cfo_hz  = cfo_hz;
+    b->n_symbols = modem_get_rx_symbols(b->symbols, MODEM_RX_SYMBOLS_MAX);  /* we are on the decoder's thread */
 }
 
 /* The core counts a byte when it leaves the queue to be sent. Solo's `tx_bytes` are those the peer has acknowledged:
@@ -1063,6 +1066,10 @@ static int mercury_proto_take_rx_burst(void *state, SoloProtocolBurstInfo *out)
     out->cfo_hz    = st->popped.has_cfo ? st->popped.cfo_hz : 0.0;
     out->tone_rows = out->tone_cols = 0u;
     out->eq_syms_count = 0u;
+    if (out->eq_syms_out && (size_t)st->popped.n_symbols <= out->eq_syms_cap) {
+        out->eq_syms_count = (size_t)st->popped.n_symbols;
+        memcpy(out->eq_syms_out, st->popped.symbols, out->eq_syms_count * 2u * sizeof(float));
+    }
     return 1;
 }
 
@@ -1298,7 +1305,8 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     MERCURY_SOLO_LICENSE,
     "MercuryV2, Rhizomatica's HF OFDM/MFSK adaptive Carousel ARQ + broadcast modem (500/2300/2750 Hz)",
     kMercuryIconSvg,
-    SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_BROADCAST | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE,
+    SOLO_PROTO_CAP_ARQ | SOLO_PROTO_CAP_BROADCAST | SOLO_PROTO_CAP_MULTI_BW | SOLO_PROTO_CAP_IDLE_PROBE |
+        SOLO_PROTO_CAP_CONSTELLATION,
     kMercuryOptionsSchemaJson,
     mercury_proto_state_size,
     mercury_proto_init,

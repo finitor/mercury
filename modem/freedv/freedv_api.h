@@ -362,6 +362,11 @@ int freedv_get_rx_crc_seeded(struct freedv *freedv);
 /* The OFDM demodulator's carrier offset estimate, Hz (positive: the signal
  * is above nominal); returns 0, *hz untouched, for a mode that is not OFDM. */
 int freedv_get_freq_offset(struct freedv *freedv, float *hz);
+/* The constellation of the last packet demodulated, for plotting: up to `cap`
+ * of its symbols, evenly spaced, as interleaved re, im, each over its amplitude
+ * estimate as the demapper sees it, turned so the points form an upright
+ * square grid.  Returns how many; 0 for a mode that is not OFDM.  Valid until the next receive call. */
+int freedv_get_rx_symbols(struct freedv *freedv, float *iq, int cap);
 int freedv_crc16_class(struct freedv *freedv, unsigned char *unpacked_bits, int nbits);
 void freedv_set_test_frames_diversity(struct freedv *freedv,
                                       int test_frames_diversity);
