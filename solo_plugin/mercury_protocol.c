@@ -38,7 +38,10 @@
 #include "modem.h"
 #include "modem_mfsk.h"
 #include "modem_psk.h"
+#include "mpsk.h"
+#include "ofdm_internal.h"
 #include "solo/end_reason.h"
+#include "solo/mode_about_write.h"
 #include "solo/notices.h"
 #include "solo/protocol_plugin.h"
 #include "tcp_interfaces.h"
@@ -537,25 +540,6 @@ static int parse_bw_hz(int hz)
     return 0;
 }
 
-static void read_manifest_bw(MercuryProtoState *st, const char *json)
-{
-    if (!json)
-        return;
-    const char *p = strstr(json, "\"protocol\"");
-    if (!p)
-        return;
-    const char *end = strchr(p, '}');
-    const char *k = strstr(p, "\"bandwidth_hz\"");
-    if (!k || (end && k > end))
-        return;
-    k += strlen("\"bandwidth_hz\"");
-    while (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r' || *k == ':' || *k == '"')
-        ++k;
-    int hz = parse_bw_hz(atoi(k));
-    if (hz)
-        st->base_bw_hz = hz;
-}
-
 static void apply_bw_cmd(int bw_hz)
 {
     char cmd[32];
@@ -668,7 +652,6 @@ static int mercury_proto_init(void *state, size_t state_bytes, const SoloProtoco
     st->host_ctx   = host ? host->ctx : NULL;
     pthread_mutex_init(&st->ev_lock, NULL);
     pthread_mutex_init(&st->bcast_lock, NULL);
-    read_manifest_bw(st, host ? host->mdl_json : NULL);
 
     mercury_host_radio_ops radio_ops;
     memset(&radio_ops, 0, sizeof(radio_ops));
@@ -1320,6 +1303,211 @@ static const SoloProtocolBroadcastVTable kMercuryBcastVTable = {
     mercury_bcast_set_access,
 };
 
+/* --- What Mercury says about itself and its modes (about_mode, about_part) ---
+ *
+ * Solo shows these when someone taps a mode's name: a paragraph a layer, put together from the parts below, and the
+ * mode's figures. The OFDM modes' geometry is read from codec2's own table (ofdm_init_mode), so it stays true to the
+ * code; payloads, frame lengths, codes and measured thresholds are docs/MODES.md's ("Mode summary"), whose sweeps say
+ * how each was measured. Keep them in step when a mode changes. */
+
+typedef enum { MERCURY_KIND_OFDM, MERCURY_KIND_MFSK, MERCURY_KIND_PSK } MercuryKind;
+
+typedef struct {
+    int         mode;      /* FREEDV_MODE_* or MERCURY_MODE_* */
+    MercuryKind kind;
+    const char *ofdm;      /* codec2's name for ofdm_init_mode, OFDM modes only */
+    int         payload;   /* bytes a frame, before the CRC (MODES.md) */
+    double      frame_s;   /* a frame's length, without the preamble (MODES.md) */
+    const char *code;      /* the code, as (coded bits, data bits) */
+    const char *rate;
+    const char *measured;  /* MODES.md's threshold, S/N in 3 kHz; Solo keeps a fact's value only to 48 bytes */
+    const char *role;      /* role part */
+    const char *rung;      /* where it sits on the ladders, for role-rung */
+} MercuryAbout;
+
+static const MercuryAbout kMercuryAbout[] = {
+    {FREEDV_MODE_DATAC16, MERCURY_KIND_OFDM, "datac16", 14, 3.08, "LDPC (640,128)", "1/5",
+     "78 of 100 frames at -4 dB, poor fading", "role-control", NULL},
+    {FREEDV_MODE_DATAC15, MERCURY_KIND_OFDM, "datac15", 30, 3.74, "LDPC (768,256)", "1/3",
+     "81 of 100 frames at -4 dB, poor fading", "role-rung", "1 of the 500 Hz ladder"},
+    {FREEDV_MODE_DATAC4, MERCURY_KIND_OFDM, "datac4", 54, 5.17, "LDPC (1472,448)", "about 1/3",
+     "90 of 100 frames at -4 dB, poor fading", "role-rung", "2 of the 500 Hz ladder"},
+    {FREEDV_MODE_DATAC3, MERCURY_KIND_OFDM, "datac3", 126, 3.19, "LDPC (2048,1024)", "1/2",
+     "74 of 100 frames at 0 dB, poor fading", "role-rung", "3 of every ladder"},
+    {FREEDV_MODE_DATAC1, MERCURY_KIND_OFDM, "datac1", 510, 4.18, "LDPC (8192,4096)", "1/2",
+     "92 of 100 frames at 5 dB, poor fading", "role-rung", "4 of the 2300 and 2750 Hz ladders"},
+    {FREEDV_MODE_DATAN1, MERCURY_KIND_OFDM, "datan1", 243, 4.15, "repeat-accumulate LDPC (3072,2048)", "2/3",
+     "90% of frames at -1.7 dB, steady signal", "role-rung", "4 of the 500 Hz ladder"},
+    {FREEDV_MODE_QAM16N1, MERCURY_KIND_OFDM, "qam16n1", 179, 2.25, "repeat-accumulate LDPC (3072,1536)", "1/2",
+     "90% of frames at 4.4 dB, steady signal", "role-rung", "5 of the 500 Hz ladder"},
+    {FREEDV_MODE_QAM16N2, MERCURY_KIND_OFDM, "qam16n2", 242, 2.25, "repeat-accumulate LDPC (3072,2048)", "2/3",
+     "90% of frames at 5.9 dB, steady signal", "role-rung", "6, the top, of the 500 Hz ladder"},
+    {FREEDV_MODE_DATAC17, MERCURY_KIND_OFDM, "datac17", 1184, 5.45, "LDPC (16200,9720), shortened", "3/5",
+     "90% of frames at 2.8 dB, steady signal", "role-rung", "5 of the 2300 Hz ladder"},
+    {FREEDV_MODE_QAM16C2, MERCURY_KIND_OFDM, "qam16c2", 1183, 2.85, "LDPC (16200,9720), shortened", "3/5",
+     "90% of frames at 9.2 dB, steady signal", "role-rung", "6 of the 2300 Hz ladder"},
+    {FREEDV_MODE_QAM64C2, MERCURY_KIND_OFDM, "qam64c2", 1192, 1.92, "LDPC (16200,10800), shortened", "2/3",
+     "90% of frames at 14.0 dB, steady signal", "role-rung", "7, the top, of the 2300 Hz ladder"},
+    {FREEDV_MODE_DATAC17W, MERCURY_KIND_OFDM, "datac17w", 1170, 4.50, "LDPC (16200,9720), shortened", "3/5",
+     "90% of frames at 3.0 dB, steady signal", "role-rung", "5 of the 2750 Hz ladder"},
+    {FREEDV_MODE_QAM16C2W, MERCURY_KIND_OFDM, "qam16c2w", 1169, 2.40, "LDPC (16200,9720), shortened", "3/5",
+     "90% of frames at 10.0 dB, steady signal", "role-rung", "6 of the 2750 Hz ladder"},
+    {FREEDV_MODE_QAM64C2W, MERCURY_KIND_OFDM, "qam64c2w", 1150, 1.60, "LDPC (16200,10800), shortened", "2/3",
+     "90% of frames at 14.2 dB, steady signal", "role-rung", "7, the top, of the 2750 Hz ladder"},
+    {MERCURY_MODE_MFSK, MERCURY_KIND_MFSK, NULL, 98, 13.5, "LDPC (1600,800)", "1/2",
+     "90% of frames at -11.1 dB, steady signal", "role-floor", "0 of the 2300 and 2750 Hz ladders"},
+    {MERCURY_MODE_MFSK_N32, MERCURY_KIND_MFSK, NULL, 98, 26.2, "LDPC (1600,800)", "1/2",
+     "90% at -14.1 dB steady, -10.4 dB fading", "role-floor500", "0 of the 500 Hz ladder"},
+    {MERCURY_MODE_MFSK_W2, MERCURY_KIND_MFSK, NULL, 98, 6.56, "LDPC (1600,800)", "1/2",
+     "90% at -8 dB steady, -5 dB fading", "role-rung",
+     "1 of the 2300 and 2750 Hz ladders"},
+    {MERCURY_MODE_PSK3, MERCURY_KIND_PSK, NULL, 133, 3.86, "repeat-accumulate LDPC (2172,1080)", "1/2",
+     "90% at -3.1 dB steady, +1.6 dB fading", "role-rung",
+     "2 of the 2300 and 2750 Hz ladders"},
+    {MERCURY_MODE_PSKC, MERCURY_KIND_PSK, NULL, 14, 1.42, "repeat-accumulate LDPC (648,128)", "1/5",
+     "90% at -2 dB steady, +2 dB fading", "role-pskc", NULL},
+};
+
+/* The MFSK modes' tone spacing and symbol length (modem_mfsk.h): 32 tones each, 5 bits a symbol. */
+#define MERCURY_MFSK_TONES 32
+#define MERCURY_MFSK_BITS  5
+/* The PSK modes' carriers and symbol rate (modem_psk.h, mpsk.h). */
+#define MERCURY_PSK_CARRIERS 3
+#define MERCURY_PSK_BAUD     (8000 / MPSK_SPS)
+#define MERCURY_PSK_WIDTH_HZ 1300 /* MODES.md, "Occupied Hz" */
+
+static const SoloAboutText kMercuryAboutText[] = {
+    {"mercury",
+     "MercuryV2 is an HF modem from the Rhizomatica project, for two-way sessions and broadcasts. In a session each side "
+     "sends on a ladder of modes, from slow tones that get through well below the noise to 64-QAM, and moves up or down a "
+     "rung by how many of its frames get through.\n\n"
+     "A session runs in one of three bandwidths, chosen by the station that calls: 500 Hz, to fit behind a narrow filter; "
+     "2300 Hz, the default; or 2750 Hz, for radios that pass 3 kHz. Every mode is centred on 1500 Hz, so one passband "
+     "setting on the radio suits them all. Each frame ends in a 16-bit CRC, and only frames that pass it are delivered.\n\n"
+     "The figures measured for each mode are Mercury's own: the signal-to-noise ratio, in 3 kHz, at which that share of "
+     "its frames got through, on a steady signal or on a simulated fading path."},
+    {"ofdm",
+     "The signal is OFDM, one of the data modes of FreeDV's codec2 library or one made for Mercury on the same lines: "
+     "{x-carriers} carriers {x-carrier_spacing} apart, centred on 1500 Hz, about {width_hz} Hz wide. Each carrier sends "
+     "{baud} symbols a second, each starting with a guard of {x-guard} that soaks up the echoes of the path, and one "
+     "symbol in every {x-pilot_every} is a known pilot, from which the receiver measures how the path has changed the "
+     "signal. A burst starts with a preamble, by which the receiver finds it."},
+    {"qpsk", "Each symbol is QPSK: one of four phases, carrying {bits_per_symbol} bits."},
+    {"16qam",
+     "Each symbol is 16-QAM: one of 16 points of phase and amplitude, carrying {bits_per_symbol} bits. It needs a "
+     "stronger signal than QPSK, since its points lie closer together."},
+    {"64qam",
+     "Each symbol is 64-QAM: one of 64 points of phase and amplitude, carrying {bits_per_symbol} bits, for the "
+     "strongest, steadiest signals."},
+    {"mfsk",
+     "This is Mercury's own weak-signal mode: {tones} tones {x-tone_spacing} apart, about {width_hz} Hz in all, one "
+     "sounding at a time, {baud} a second, each carrying {bits_per_symbol} bits. The receiver only measures how much "
+     "energy each tone has, never its phase, so fading that would defeat a coherent mode costs it little. A known run of "
+     "tones at each end of a frame lets the receiver find it from either."},
+    {"psk",
+     "The signal is {x-carriers} carriers, at 900, 1500 and 2100 Hz, each sending {baud} symbols a second of "
+     "differential QPSK: each symbol's {bits_per_symbol} bits are in how far its phase turned from the one before, so "
+     "the receiver needs no measure of the path. There is no preamble: the receiver finds a frame from marker symbols "
+     "within it. It fades more like the tone modes than the OFDM ones."},
+    {"ldpc",
+     "Its data is protected by a low-density parity-check code, {code}, at rate {code_rate}: each frame carries "
+     "{payload_bytes} bytes and its CRC, and takes {x-frame}."},
+    {"role-control",
+     "Mercury sends its control frames in this mode: calls and their answers, the polls and acknowledgements of a "
+     "session, and its goodbye. A peer that hears this station well gets the shorter PSK control frame instead."},
+    {"role-pskc",
+     "This is the short control frame, on the carriers of the PSK rung: a session sends it instead of its usual control "
+     "frame to a peer that hears it at 3 dB or better, in less than half the time."},
+    {"role-rung",
+     "In a session it is rung {x-rung}. A session starts on the rung that the signal of the call supports, and moves up "
+     "or down by how many of its frames get through."},
+    {"role-floor",
+     "It is rung {x-rung}, the floor: the mode a session falls back to when nothing faster gets through, and the one "
+     "it sends its calls and control frames in when the signal is that weak."},
+    {"role-floor500",
+     "It is rung {x-rung}, the floor: the mode a session falls back to when nothing faster gets through, and the one "
+     "it sends its calls and control frames in when the signal is that weak. A 2300 or 2750 Hz session that could "
+     "connect only on these tones keeps them as its floor, under its own faster rungs."},
+};
+
+static const MercuryAbout *mercury_about_find(const char *mode)
+{
+    for (size_t i = 0; i < sizeof(kMercuryAbout) / sizeof(kMercuryAbout[0]); ++i)
+        if (strcmp(mode, mode_name_short(kMercuryAbout[i].mode)) == 0)
+            return &kMercuryAbout[i];
+    return NULL;
+}
+
+static int mercury_proto_about_mode(const void *state, const char *mode, SoloModeAbout *out)
+{
+    (void)state;
+    if (!mode || !out || out->struct_size < sizeof(SoloModeAbout))
+        return 0;
+    solo_about_part_key(out, SOLO_ABOUT_PROTOCOL, "mercury");
+    if (mode[0] == '\0') {
+        solo_about_fact(out, "x-bandwidths", "500, 2300 and 2750 Hz");
+        return 1;
+    }
+    const MercuryAbout *a = mercury_about_find(mode);
+    if (!a)
+        return 0;
+    if (a->kind == MERCURY_KIND_OFDM) {
+        struct OFDM_CONFIG c;
+        char name[16];
+        memset(&c, 0, sizeof(c));
+        snprintf(name, sizeof(name), "%s", a->ofdm);
+        ofdm_init_mode(name, &c);
+        const double sym_s = c.ts + c.tcp;
+        solo_about_part_key(out, SOLO_ABOUT_FAMILY, "ofdm");
+        solo_about_part_key(out, SOLO_ABOUT_MODULATION, c.bps >= 6 ? "64qam" : c.bps == 4 ? "16qam" : "qpsk");
+        solo_about_fact(out, "width_hz", "%.0f", c.nc / c.ts);
+        solo_about_fact(out, "x-carriers", "%d", c.nc);
+        solo_about_fact(out, "x-carrier_spacing", "%g Hz", 1.0 / c.ts);
+        solo_about_fact(out, "baud", "%.4g", 1.0 / sym_s);
+        solo_about_fact(out, "x-guard", "%.0f ms", c.tcp * 1000.0);
+        solo_about_fact(out, "x-pilot_every", "%d", c.ns);
+        solo_about_fact(out, "modulation", c.bps >= 6 ? "64-QAM" : c.bps == 4 ? "16-QAM" : "QPSK");
+        solo_about_fact(out, "bits_per_symbol", "%d", c.bps);
+    } else if (a->kind == MERCURY_KIND_MFSK) {
+        /* 32 tones at 15.625 (500 Hz), 31.25 (1 kHz) or 62.5 Hz (2 kHz); 80, 40 or 20 ms symbols (modem_mfsk.h). */
+        const double spacing = a->mode == MERCURY_MODE_MFSK_N32 ? 15.625 : a->mode == MERCURY_MODE_MFSK_W2 ? 62.5 : 31.25;
+        const double sym_ms  = a->mode == MERCURY_MODE_MFSK_N32 ? 80.0 : a->mode == MERCURY_MODE_MFSK_W2 ? 20.0 : 40.0;
+        solo_about_part_key(out, SOLO_ABOUT_FAMILY, "mfsk");
+        solo_about_fact(out, "width_hz", "%.0f", spacing * MERCURY_MFSK_TONES);
+        solo_about_fact(out, "tones", "%d", MERCURY_MFSK_TONES);
+        solo_about_fact(out, "x-tone_spacing", "%g Hz", spacing);
+        solo_about_fact(out, "baud", "%g", 1000.0 / sym_ms);
+        solo_about_fact(out, "modulation", "%d-tone MFSK, non-coherent", MERCURY_MFSK_TONES);
+        solo_about_fact(out, "bits_per_symbol", "%d", MERCURY_MFSK_BITS);
+    } else {
+        solo_about_part_key(out, SOLO_ABOUT_FAMILY, "psk");
+        solo_about_fact(out, "width_hz", "%d", MERCURY_PSK_WIDTH_HZ);
+        solo_about_fact(out, "x-carriers", "%d", MERCURY_PSK_CARRIERS);
+        solo_about_fact(out, "baud", "%d", MERCURY_PSK_BAUD);
+        solo_about_fact(out, "modulation", "differential QPSK");
+        solo_about_fact(out, "bits_per_symbol", "2");
+    }
+    solo_about_part_key(out, SOLO_ABOUT_CODE, "ldpc");
+    solo_about_fact(out, "code", "%s", a->code);
+    solo_about_fact(out, "code_rate", "%s", a->rate);
+    solo_about_fact(out, "payload_bytes", "%d", a->payload);
+    solo_about_fact(out, "x-frame", "%.2f s", a->frame_s);
+    solo_about_fact(out, "net_bps", "%.0f", a->payload * 8.0 / a->frame_s);
+    solo_about_fact(out, "x-measured", "%s", a->measured);
+    solo_about_part_key(out, SOLO_ABOUT_ROLE, a->role);
+    if (a->rung)
+        solo_about_fact(out, "x-rung", "%s", a->rung);
+    return 1;
+}
+
+static size_t mercury_proto_about_part(const void *state, const char *key, const char *lang, char *out, size_t cap)
+{
+    (void)state;
+    (void)lang;
+    return solo_about_part_text(kMercuryAboutText, sizeof(kMercuryAboutText) / sizeof(kMercuryAboutText[0]), key, out,
+                                cap);
+}
+
 static const SoloProtocolVTable kMercuryProtoVTable = {
     SOLO_PROTOCOL_ABI_VERSION,
     (uint32_t)sizeof(SoloProtocolVTable),
@@ -1366,6 +1554,15 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     mercury_proto_rx_burst_detail,
     NULL, /* take_spot */
     mercury_proto_take_notice,
+    NULL, /* cut_tx */
+    NULL, /* bcast_fits */
+    NULL, /* mode_width_hz */
+    NULL, /* hands */
+    NULL, /* fit_call */
+    NULL, /* take_note_levels */
+    NULL, /* take_tx_burst */
+    mercury_proto_about_mode,
+    mercury_proto_about_part,
 };
 
 SOLO_PLUGIN_EXPORT const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)

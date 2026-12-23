@@ -2,6 +2,20 @@
 
 These are the plugin's own versions. Solo shows the version of the Mercury it was built from instead.
 
+## Unreleased
+
+It still loads in Solo 0.5.0 or later; the descriptions need a Solo newer than 0.17.0.
+
+- Mercury describes itself and its 19 modes, for the bubble Solo shows when someone taps a mode's name or the
+  protocol's: how each mode's signal is built, its code, where it sits on the ladders, and its figures. The OFDM modes'
+  geometry comes from codec2's mode table; payloads, frame lengths and the measured thresholds from `docs/MODES.md`.
+- The MDL manifest, `mercury_mdl.json`, is gone: Solo no longer reads one, and it described only three of the modes.
+  `make install` deletes the copy an older bundle left in the plugin folder. `solo_abi/` is refreshed from Solo.
+
+Tested on macOS (Apple Silicon): `make check`; in Solo's demo mode, all 19 modes and the protocol answer with every
+paragraph and figure, and an unknown mode is refused. Not tested: a session, since the plugin's sending and receiving
+are unchanged, and the bubble itself on a page with a Mercury session.
+
 ## 0.2.0 (2026-12-22)
 
 Built from upstream `mercuryv2` at `3a1b4471`, 236 commits after Mercury 1.9.28. Its sessions still work with 1.9.28,
