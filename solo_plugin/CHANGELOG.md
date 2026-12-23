@@ -9,6 +9,7 @@ It still loads in Solo 0.5.0 or later; the descriptions need a Solo newer than 0
 - Mercury describes itself and its 19 modes, for the bubble Solo shows when someone taps a mode's name or the
   protocol's: how each mode's signal is built, its code, where it sits on the ladders, and its figures. The OFDM modes'
   geometry comes from codec2's mode table; payloads, frame lengths and the measured thresholds from `docs/MODES.md`.
+  A mode's description leaves out the protocol's own paragraphs, which only the protocol's description gives.
 - The MDL manifest, `mercury_mdl.json`, is gone: Solo no longer reads one, and it described only three of the modes.
   `make install` deletes the copy an older bundle left in the plugin folder. `solo_abi/` is refreshed from Solo.
 
