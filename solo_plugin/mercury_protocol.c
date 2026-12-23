@@ -1383,9 +1383,7 @@ static const SoloAboutText kMercuryAboutText[] = {
      "rung by how many of its frames get through.\n\n"
      "A session runs in one of three bandwidths, chosen by the station that calls: 500 Hz, to fit behind a narrow filter; "
      "2300 Hz, the default; or 2750 Hz, for radios that pass 3 kHz. Every mode is centred on 1500 Hz, so one passband "
-     "setting on the radio suits them all. Each frame ends in a 16-bit CRC, and only frames that pass it are delivered.\n\n"
-     "The figures measured for each mode are Mercury's own: the signal-to-noise ratio, in 3 kHz, at which that share of "
-     "its frames got through, on a steady signal or on a simulated fading path."},
+     "setting on the radio suits them all. Each frame ends in a 16-bit CRC, and only frames that pass it are delivered."},
     {"ofdm",
      "The signal is OFDM, one of the data modes of FreeDV's codec2 library or one made for Mercury on the same lines: "
      "{x-carriers} carriers {x-carrier_spacing} apart, centred on 1500 Hz, about {width_hz} Hz wide. Each carrier sends "
@@ -1411,7 +1409,9 @@ static const SoloAboutText kMercuryAboutText[] = {
      "within it. It fades more like the tone modes than the OFDM ones."},
     {"ldpc",
      "Its data is protected by a low-density parity-check code, {code}, at rate {code_rate}: each frame carries "
-     "{payload_bytes} bytes and its CRC, and takes {x-frame}."},
+     "{payload_bytes} bytes and its CRC, and takes {x-frame}. The figure measured for it is Mercury's own: the "
+     "signal-to-noise ratio, in 3 kHz, at which that share of its frames got through, on a steady signal or on a "
+     "simulated fading path."},
     {"role-control",
      "Mercury sends its control frames in this mode: calls and their answers, the polls and acknowledgements of a "
      "session, and its goodbye. A peer that hears this station well gets the shorter PSK control frame instead."},
@@ -1443,8 +1443,9 @@ static int mercury_proto_about_mode(const void *state, const char *mode, SoloMod
     (void)state;
     if (!mode || !out || out->struct_size < sizeof(SoloModeAbout))
         return 0;
-    solo_about_part_key(out, SOLO_ABOUT_PROTOCOL, "mercury");
     if (mode[0] == '\0') {
+        /* The protocol paragraph only for the protocol itself: every mode would repeat it. */
+        solo_about_part_key(out, SOLO_ABOUT_PROTOCOL, "mercury");
         solo_about_fact(out, "x-bandwidths", "500, 2300 and 2750 Hz");
         return 1;
     }
