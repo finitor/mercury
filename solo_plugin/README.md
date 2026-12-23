@@ -12,7 +12,6 @@ The bundle is a folder called `mercury` with three files:
 |---|---|---|
 | `libmercury_protocol.so` | `mercury_protocol.c` | Mercury's whole engine (sessions, broadcasts, every mode) behind Solo's protocol interface |
 | `libmercury_phy.so` | `mercury_phy.c` | Three of Mercury's modes (DATAC16, DATAC3, DATAC1) as plain waveforms |
-| `mercury_mdl.json` | `mercury_mdl.json` | The description of those three modes |
 
 On Windows the libraries are `mercury_protocol.dll` and `mercury_phy.dll`. On macOS they end in `.so` too, as Solo's own
 plugins do.
@@ -84,7 +83,7 @@ What has been tested is in [`CHANGELOG.md`](CHANGELOG.md).
     solo_plugin/make-bundle.sh macos-arm64
 
 writes `mercury-solo-plugin-<version>-<platform>.zip` and its `.sha256` in `solo_plugin/build/dist`. The zip holds the
-`mercury/` folder Solo expects: the libraries (stripped, and on macOS signed ad hoc), `mercury_mdl.json`, `README.txt`,
+`mercury/` folder Solo expects: the libraries (stripped, and on macOS signed ad hoc), `README.txt`,
 `NOTICE.txt` and the licences. The platform names are `linux-x86_64`, `macos-arm64`, `macos-x86_64` and
 `windows-x86_64`; the last packs `build-w64`. `NOTICE.txt` names the commit the plugin was built from, which is how
 people get its source as the GPL requires, so pack only what is committed and pushed.

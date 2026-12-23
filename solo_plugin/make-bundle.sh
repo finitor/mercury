@@ -23,7 +23,7 @@ esac
 OUT=${2:-$BUILD/dist}
 
 # The zip must hold what its name says.
-for f in $LIBS mercury_mdl.json; do
+for f in $LIBS; do
     [ -f "$BUILD/mercury/$f" ] || { echo "no $BUILD/mercury/$f: build the bundle first" >&2; exit 1; }
 done
 case "$PLATFORM" in
@@ -50,7 +50,6 @@ trap 'rm -rf "${STAGE:?}"' EXIT
 DIR=$STAGE/mercury
 mkdir -p "$DIR" "$OUT"
 OUT=$(cd "$OUT" && pwd)
-cp "$BUILD/mercury/mercury_mdl.json" "$DIR/"
 for f in $LIBS; do
     cp "$BUILD/mercury/$f" "$DIR/"
     # Symbols out: smaller files.

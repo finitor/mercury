@@ -4,9 +4,9 @@
  * Design rules:
  * - Strict C11/C++20 compatible ABI: no C++ STL types, exceptions, RTTI, or vtables.
  * - Zero heap allocations on the 10 ms audio tick: caller owns the state buffer.
- * - Protocol plugins may resolve loaded DataPhy plugins via host->lookup_phy(), read
- *   their validated MDL JSON manifest via host->mdl_json, and emit structured log
- *   messages via host->log().
+ * - Protocol plugins may resolve loaded DataPhy plugins via host->lookup_phy() and emit
+ *   structured log messages via host->log(). Everything a plugin says about itself and
+ *   its modes is in this vtable: there is no manifest beside it.
  * - The host makes a plugin's calls one at a time: none starts before the last has returned, so none comes during step(),
  *   and the take_*() calls follow step(), probe_idle() or a command. They may come from different threads (init() and the
  *   first options before the one that steps has started, destroy() after it has ended), so keep no thread-local state. A
@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "solo/mode_about.h"
 #include "solo/phy_plugin.h"
 
 #ifdef __cplusplus
@@ -105,6 +106,8 @@ typedef struct SoloProtocolBurstInfo {
 
 /* More about the burst take_rx_burst() popped last. The host sets struct_size to its own sizeof before the call; a plugin
  * writes no field that would end beyond it. */
+#define SOLO_BURST_MAX_NOTES 32u  /* note_hz's length: as many tones as the widest alphabet a plugin reports */
+
 typedef struct SoloProtocolBurstDetail {
     uint32_t struct_size;
     int overheard;            /* 1: between two other stations. 0: for this station, or for everybody (a broadcast) */
@@ -121,7 +124,46 @@ typedef struct SoloProtocolBurstDetail {
     double fade_db;           /* how much the signal's strength varied, 0 when steady */
     double cfo_hz;            /* the sender's frequency, above (+) or below ours */
     int repaired_cw;          /* codewords that decoded only with an earlier copy's help */
+
+    /* The burst's tones are musical notes, and these are their pitches: note_hz[k] is the audio frequency, in Hz, of
+     * column k of SoloProtocolBurstInfo's tone_shares. Solo's pages then show the burst as organ pipes, a pipe a note,
+     * not as a tone wheel. For a plugin whose tones are meant as music only: leave note_count at 0 for an ordinary FSK
+     * alphabet. The host ignores the pitches unless note_count equals tone_cols, each lies between 0 and 4000 Hz and none
+     * repeats. Only if struct_size reaches past note_hz: a host built before these fields gives a smaller one. Additive
+     * in ABI v1. */
+    uint32_t note_count;                          /* output: pitches in note_hz, 0 if the tones aren't notes */
+    double note_hz[SOLO_BURST_MAX_NOTES];
+
+    /* For notes, when they sounded and which were sent, so the pages can light up, on what they drew live from
+     * take_note_levels(), the notes the frame really carried. note_s: each tone_shares row's length, s. ended_s: where the
+     * burst ended on the plugin's audio clock (SoloProtocolNoteLevels::end_s). sent_out (caller-owned, sent_cap long):
+     * for each row of tone_shares, a mask of the notes sent in it, bit k for note_hz[k]; 0 for a row whose notes aren't
+     * known. sent_rows: rows written, tone_rows or 0. Only if struct_size reaches past sent_rows. Additive in ABI v1. */
+    double note_s;
+    double ended_s;
+    uint32_t* sent_out;
+    size_t sent_cap;
+    size_t sent_rows;
 } SoloProtocolBurstDetail;
+
+/* The notes a plugin hears as they sound, and those it sends as they go out (`sent`), for the pages' live view of a mode
+ * whose tones are notes: rows of each note's power, one row every row_s seconds, oldest first. The host sets struct_size to its own sizeof; a plugin writes no field
+ * that ends past it. */
+typedef struct SoloProtocolNoteLevels {
+    uint32_t struct_size;
+    uint32_t note_count;                  /* output: notes, as note_hz in SoloProtocolBurstDetail */
+    double note_hz[SOLO_BURST_MAX_NOTES]; /* output */
+    double row_s;                         /* output: each row's length, s */
+    double end_s;                         /* output: the end of the last row on the plugin's audio clock: seconds of audio
+                                           * it has listened to. The same clock as SoloProtocolBurstDetail::ended_s */
+    float* levels_out;                    /* caller-owned [rows * note_count]: each note's power, on any one scale */
+    size_t levels_cap;                    /* capacity in floats */
+    size_t rows;                          /* output: rows written */
+    uint32_t sent;                        /* output: 1 for notes this station sends, from its audio as it goes out; then
+                                           * end_s is on a clock of their own, seconds of audio it has sent, and the
+                                           * pages draw them in the transmit colours. 0: notes heard. One take is all one
+                                           * or the other. Only if struct_size reaches past it; additive in ABI v1 */
+} SoloProtocolNoteLevels;
 
 /* The struct_size a plugin must be given to fill in SoloProtocolBurstDetail at all: up to data_len. */
 #define SOLO_BURST_DETAIL_MIN_SIZE (offsetof(SoloProtocolBurstDetail, data_len) + sizeof(size_t))
@@ -379,9 +421,12 @@ typedef void (*SoloProtocolLogFn)(void* host_ctx, int level, const char* msg);
 typedef struct SoloProtocolHost {
     void* ctx;                           /* opaque host pointer passed back to callbacks */
     SoloProtocolPhyLookupFn lookup_phy;  /* resolve a loaded DataPhy vtable by mode name */
-    const char* mdl_json;                /* validated MDL JSON for this protocol, or NULL */
+    const char* mdl_json;                /* always NULL: kept so the fields after it stay where they were. It once
+                                          * carried a JSON manifest of the plugin's modes, which nothing used */
     SoloProtocolLogFn log;               /* optional (nullable) structured host logger */
 } SoloProtocolHost;
+
+/* SoloModeAbout and SoloAboutLayer, what about_mode() fills in, are in solo/mode_about.h, shared with voice plugins. */
 
 /* What cut_tx() took back, [dropped_from, dropped_to), and what it left, [kept_from, kept_to): not yet acknowledged, and still
  * to be delivered. */
@@ -555,6 +600,36 @@ typedef struct SoloProtocolVTable {
      * leaves out more than a station number (solo_call_needs_id), the plugin also sends the full one, as text, at the end of
      * what it sends and at least every 10 minutes (docs/long-callsigns.md). */
     int (*fit_call)(const void* state, const char* call, char* out, size_t cap);
+
+    /* Optional (nullable, additive in ABI v1): the note levels heard since the last call (SoloProtocolNoteLevels), for a
+     * plugin whose tones are notes. Returns 1 with rows written, 0 if there are none. The host asks after each step while
+     * a page shows them, and only the active protocol. Work them out only while they are asked for: a plugin may stop a
+     * second after the last call, and start again at the next. Keep at most a few seconds of rows; drop the oldest. */
+    int (*take_note_levels)(void* state, SoloProtocolNoteLevels* out);
+
+    /* Optional (nullable, additive in ABI v1): pop one burst this station sent, as take_rx_burst() pops one it received:
+     * its mode as received bursts name it, n_cw, and its tone_shares or eq_syms. The pages draw it in the constellation's
+     * square, in the transmit colours, while it goes out. Returns 1 if popped, 0 if none waits. The host asks after each
+     * step and passes it on as it is popped, so queue it when the burst starts going out, not when it is built.
+     *
+     * Draw it as the burst goes on the air, not as it was meant: read it back from the burst's own audio after the
+     * plugin's conditioning, as a receiver would (Solo Core: plugins/solo_core/solo/sent_plot.hpp), so clipping shows.
+     * Work them out only while the host asks: it sets the option "sent_plots" to "1" while a page shows plots, and to
+     * "0" when none does; it starts as "0". Keep that key out of options_schema_json. Keep at most a couple; drop the
+     * oldest. Received bursts' fields that don't apply (snr, lost, failed) are ignored. */
+    int (*take_tx_burst)(void* state, SoloProtocolBurstInfo* out);
+
+    /* Optional (nullable, additive in ABI v1, both or neither): describe a mode, for people (docs/how-to-build-a-plugin.md,
+     * "Describing your modes"). about_mode() names the parts of `mode`'s description in `out` and lists its facts; `mode`
+     * "" asks for the protocol itself, which is its SOLO_ABOUT_PROTOCOL part alone. Returns 1 if it knows the mode, else 0.
+     * about_part() writes the plain text of part `key` (NUL-terminated) in language `lang` (a BCP 47 tag such as "en"; answer
+     * in English if you have no other) and returns its length, or 0 for a key it doesn't know. Text may name a fact in
+     * braces, "{baud} symbols a second": the host fills it in from the mode's facts, and leaves out a part that names one the
+     * mode doesn't have. Facts are "key=value" lines: the keys the guide lists, or your own starting "x-", whose value is
+     * shown as written; the host ignores others. The host asks between steps, as for get_option(), when a page wants a
+     * description, and keeps the answers: give the same ones every time. */
+    int (*about_mode)(const void* state, const char* mode, SoloModeAbout* out);
+    size_t (*about_part)(const void* state, const char* key, const char* lang, char* out, size_t cap);
 } SoloProtocolVTable;
 
 /* cut_tx's answer, from three counts: `acked` as tx_bytes(), `unsent` where the bytes that have never been sent begin,

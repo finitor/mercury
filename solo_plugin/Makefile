@@ -3,7 +3,6 @@
 # Builds shared modules without touching the main Mercury build tree:
 #   libmercury_phy.so       (Solo DataPhy plugin,      solo_phy_register)
 #   libmercury_protocol.so  (Solo Chameleon protocol,  solo_protocol_register)
-#   mercury_mdl.json        (MDL v1 manifest)
 # On Windows the modules are mercury_phy.dll and mercury_protocol.dll.
 #
 # They are built in build/mercury/ (build-w64/mercury/ for Windows) and copied to
@@ -220,13 +219,12 @@ else
   PHY_LIB   := $(BUNDLE_DIR)/libmercury_phy.so
   PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
 endif
-MDL_OUT   := $(BUNDLE_DIR)/mercury_mdl.json
 
 .PHONY: all bundle install clean check tests check-solo-headers print-version
 
 all: install
 
-bundle: check-solo-headers $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT)
+bundle: check-solo-headers $(PHY_LIB) $(PROTO_LIB)
 
 # Each file is copied beside its final name and renamed, so a running Solo keeps the
 # copy it has loaded.
@@ -235,11 +233,12 @@ ifeq ($(strip $(PLUGIN_DIR)),)
 	@echo "Not copied to a Solo plugin folder: no LOCALAPPDATA or PLUGIN_DIR. The bundle is $(BUNDLE_DIR)"
 else
 	@mkdir -p "$(PLUGIN_DIR)/mercury"
-	@for f in $(PHY_LIB) $(PROTO_LIB) $(MDL_OUT); do \
+	@for f in $(PHY_LIB) $(PROTO_LIB); do \
 		n=$$(basename $$f); \
 		cp $$f "$(PLUGIN_DIR)/mercury/.$$n.new" && \
 		mv -f "$(PLUGIN_DIR)/mercury/.$$n.new" "$(PLUGIN_DIR)/mercury/$$n" || exit 1; \
 	done
+	@rm -f "$(PLUGIN_DIR)/mercury/mercury_mdl.json"  # the manifest older bundles had; Solo no longer reads one
 	@echo "  -> $(PLUGIN_DIR)/mercury"
 endif
 
@@ -293,11 +292,6 @@ $(PHY_LIB): $(PHY_OBJS)
 $(PROTO_LIB): $(PROTO_OBJS)
 	@mkdir -p $(BUNDLE_DIR)
 	$(CC) $(SHLIB_LDFLAGS) -o $@ $(PROTO_OBJS) $(SYS_LIBS)
-	@echo "  -> $@"
-
-$(MDL_OUT): mercury_mdl.json
-	@mkdir -p $(BUNDLE_DIR)
-	cp $< $@
 	@echo "  -> $@"
 
 # Load the protocol module as Solo does, init and destroy it twice and unload
