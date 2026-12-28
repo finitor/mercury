@@ -35,8 +35,9 @@ It keeps its state in globals, so a process can hold only one; a second is refus
 
 ## Build
 
-It needs a C compiler and GNU make. Solo's ABI headers are in `solo_abi/`, copied from `engine/solo/` in Solo 0.17.0. To build against
-another Solo, give its checkout as `SOLO_DIR`, an absolute path or one relative to `solo_plugin/`.
+It needs a C compiler and GNU make. Solo's ABI headers are in `solo_abi/`, copied from `engine/solo/` in Solo (`main`,
+after 0.17.0). To build against another Solo, give its checkout as `SOLO_DIR`, an absolute path or one relative to
+`solo_plugin/`.
 
     make -C solo_plugin                               # build, and install for this user
     make -C solo_plugin bundle                        # build only
@@ -101,8 +102,9 @@ The plugin is pinned to the upstream commit named in [`CHANGELOG.md`](CHANGELOG.
 4. Look at `ARQ_CONNECT_MINOR` in `datalink_arq/arq_protocol.h` and at upstream's release notes: they decide which
    Mercury versions the plugin can connect to.
 5. Disable any new workflow of upstream's (see "Release").
-6. Check that the changes below are still there and still needed. Then clean, run all the tests above, and update the
-   commit and the compatibility table on the front page and in `CHANGELOG.md`.
+6. Check that the changes below are still there and still needed. Then update the commit in `Makefile`
+   (`UPSTREAM_COMMIT`, which Solo shows), and the commit and the compatibility table on the front page and in
+   `CHANGELOG.md`. Clean, and run all the tests above.
 
 ## Changes to upstream's files
 

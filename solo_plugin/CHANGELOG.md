@@ -4,7 +4,7 @@ These are the plugin's own versions. Solo shows the version of the Mercury it wa
 
 ## Unreleased
 
-It still loads in Solo 0.5.0 or later; the descriptions need a Solo newer than 0.17.0.
+It still loads in Solo 0.5.0 or later; the descriptions and the Mercury commit need a Solo newer than 0.17.0.
 
 - Mercury describes itself and its 19 modes, for the bubble Solo shows when someone taps a mode's name or the
   protocol's: how each mode's signal is built, its code, where it sits on the ladders, and its figures. The OFDM modes'
@@ -12,6 +12,9 @@ It still loads in Solo 0.5.0 or later; the descriptions need a Solo newer than 0
   A mode's description leaves out the protocol's own paragraphs, which only the protocol's description gives.
 - The MDL manifest, `mercury_mdl.json`, is gone: Solo no longer reads one, and it described only three of the modes.
   `make install` deletes the copy an older bundle left in the plugin folder. `solo_abi/` is refreshed from Solo.
+- Solo's About page and **Settings → Plugins** say which Mercury the plugin was built from, with its commit: "built from
+  Mercury 1.9.28 3a1b4471+". The `+` means this fork changes some of that code (README.md, "Changes to upstream's
+  files"). `make check` fails if the commit isn't the one the fork is merged up to.
 
 Tested on macOS (Apple Silicon): `make check`; in Solo's demo mode, all 19 modes and the protocol answer with every
 paragraph and figure, and an unknown mode is refused. Not tested: a session, since the plugin's sending and receiving

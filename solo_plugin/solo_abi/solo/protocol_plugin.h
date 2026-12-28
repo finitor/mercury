@@ -343,7 +343,7 @@ typedef struct SoloProtocolHandsRequest {
     int ref;             /* SEND, OVERHEAR: a SOLO_HANDS_EVT_REF's number */
     int tag;             /* SEND, LISTEN, CALL: the question's, 0..255. A Hand sent under another tag isn't read */
     double delay_s;      /* SEND, LISTEN, OVERHEAR, CALL */
-    int bw_cap;          /* the channels must fit this width: 0=500, 1=1200, 2=2300 Hz */
+    int bw_cap;          /* the channels must fit this width: 0=500, 1=1200, 2=2300, 3=2750 Hz */
     int wide;            /* 1: the protocol's wider channels, for fast fading */
     const int* channels; /* SEND: one. LISTEN, OVERHEAR: n_channels of them */
     size_t n_channels;   /* CALL: channels 0 to n_channels - 1, with `channels` NULL */
@@ -459,7 +459,8 @@ typedef struct SoloProtocolVTable {
     /* Optional (nullable): release any heap allocations owned by `state` before unload. */
     void (*destroy)(void* state);
 
-    /* Reset idle probe state when returning to multi-protocol watch. */
+    /* Reset idle probe state when returning to multi-protocol watch, and after this station has sent: probe_idle() isn't
+     * called meanwhile. */
     void (*reset_idle_probe)(void* state);
 
     /* Cheap CRC-gated idle probe called every 10 ms (80 samples @ 8 kHz) while listening. */
@@ -516,7 +517,7 @@ typedef struct SoloProtocolVTable {
 
     /* Optional (nullable): set/get protocol-specific string key/value options. set_option returns 0 if it accepts the
      * key and value. Keys the host itself uses are in docs/how-to-build-a-plugin.md: among them `listen_cap`, the widest
-     * session to agree to when called ("0" to "2", as connect()'s cap), and `session_cap` (get), the one agreed. */
+     * session to agree to when called ("0" to "3", as connect()'s cap), and `session_cap` (get), the one agreed. */
     int (*set_option)(void* state, const char* key, const char* value);
     size_t (*get_option)(const void* state, const char* key, char* out, size_t cap);
 
@@ -630,6 +631,12 @@ typedef struct SoloProtocolVTable {
      * description, and keeps the answers: give the same ones every time. */
     int (*about_mode)(const void* state, const char* mode, SoloModeAbout* out);
     size_t (*about_part)(const void* state, const char* key, const char* lang, char* out, size_t cap);
+
+    /* Optional (nullable, additive in ABI v1): the other projects' code this plugin was built from, for people to see
+     * which it was: "Data2G 1.0.0-beta4 ed910284f53592f286f74bbf2b9516fc6ce95e19". A name, a version if it has one, then the
+     * full commit, with "+" after it if the source was changed; several are separated by ", ". Fill it in from the build's
+     * own pin, never by hand. NULL if the plugin wraps nobody else's code. `version` stays the plugin's own. */
+    const char* upstream;
 } SoloProtocolVTable;
 
 /* cut_tx's answer, from three counts: `acked` as tx_bytes(), `unsent` where the bytes that have never been sent begin,

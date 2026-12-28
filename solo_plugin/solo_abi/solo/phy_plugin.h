@@ -6,7 +6,7 @@
  * - Zero heap allocations on the 10 ms audio tick: all buffers cross as caller-owned
  *   pointer + length spans backed by preallocated scratch arenas.
  * - Identical vtable works both via startup-only dlopen (Pi 3B+, Linux, macOS) and via
- *   static linking on embedded targets (ESP32-S3 / esp32-tnc with SOLO_ENABLE_PLUGINS=OFF).
+ *   static linking on embedded targets (ESP32-S3, solo-esp32, with SOLO_ENABLE_PLUGINS=OFF).
  * - ABI version remains 1u during prerelease; `struct_size` allows future additive
  *   trailing fields to be detected safely without breaking existing plugins.
  */

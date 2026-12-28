@@ -1564,6 +1564,7 @@ static const SoloProtocolVTable kMercuryProtoVTable = {
     NULL, /* take_tx_burst */
     mercury_proto_about_mode,
     mercury_proto_about_part,
+    "Mercury " MERCURY_VERSION " " MERCURY_UPSTREAM_COMMIT, /* upstream: the commit is the Makefile's */
 };
 
 SOLO_PLUGIN_EXPORT const SoloProtocolVTable *solo_protocol_register(uint32_t host_abi_version)
