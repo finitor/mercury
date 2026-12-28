@@ -32,6 +32,13 @@ ROOT       := ..
 # plugin workflow read it). Solo shows Mercury's version instead.
 PLUGIN_VERSION := 0.2.0
 
+# The upstream commit the fork is merged up to: change it with every merge from
+# upstream (`make check` compares it with git and with the pages that name it).
+# The plugin gives it to Solo, with "+" after it because the fork changes some of
+# upstream's files. The "+" goes only if git shows they are all as upstream has them.
+UPSTREAM_COMMIT  := 43e752c6ff27018eda6687984cc3424a59e442b1
+UPSTREAM_CHANGED := $(shell git -C $(ROOT) diff --quiet $(UPSTREAM_COMMIT) -- . ':!solo_plugin' ':!.github' 2>/dev/null || echo +)
+
 # Solo's ABI headers: the copies in solo_abi/, or those of a Solo checkout.
 SOLO_DIR   ?=
 SOLO_INC   := $(if $(strip $(SOLO_DIR)),$(SOLO_DIR)/engine,solo_abi)
@@ -57,6 +64,7 @@ GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo
 
 BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibility=hidden \
                -DGIT_HASH=\"$(GIT_HASH)\" \
+               -DMERCURY_UPSTREAM_COMMIT=\"$(UPSTREAM_COMMIT)$(UPSTREAM_CHANGED)\" \
                -I$(SOLO_INC) \
                -I$(ROOT) \
                -I$(ROOT)/modem/freedv \
@@ -135,6 +143,7 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/common/crc6.c \
 	$(ROOT)/common/hermes_log.c \
 	$(ROOT)/common/virtual_clock.c \
+	$(ROOT)/common/audio_rt.c \
 	$(ROOT)/common/chan.c \
 	$(ROOT)/common/queue.c \
 	$(ROOT)/common/mercury_engine.c \
@@ -220,7 +229,7 @@ else
   PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
 endif
 
-.PHONY: all bundle install clean check tests check-solo-headers print-version
+.PHONY: all bundle install clean check tests check-solo-headers check-upstream print-version
 
 all: install
 
@@ -310,9 +319,21 @@ $(TEST_EVENTS): test_events.c mercury_protocol.c mercury_ids.h $(PROTO_OBJS)
 
 tests: bundle $(TEST_UNLOAD) $(TEST_EVENTS)
 
-check: tests
+check: check-upstream tests
 	./$(TEST_EVENTS)
 	./$(TEST_UNLOAD) $(PROTO_LIB)
+
+# UPSTREAM_COMMIT is the commit the front page and CHANGELOG.md name and, where the
+# clone has upstream's branch as the remote `upstream`, the one the fork is merged up to.
+check-upstream:
+	@short=$$(echo $(UPSTREAM_COMMIT) | cut -c1-8); \
+	for f in $(ROOT)/.github/README.md CHANGELOG.md; do \
+		grep -m1 'uilt from upstream' $$f | grep -q "$$short" || { \
+			echo "ERROR: $$f doesn't name UPSTREAM_COMMIT, $$short"; exit 1; }; \
+	done; \
+	base=$$(git -C $(ROOT) merge-base HEAD upstream/mercuryv2 2>/dev/null); \
+	[ -z "$$base" ] || [ "$$base" = $(UPSTREAM_COMMIT) ] || { \
+		echo "ERROR: UPSTREAM_COMMIT is $$short, but the fork is merged up to $$base"; exit 1; }
 
 clean:
 	rm -rf $(BUILD_DIR)

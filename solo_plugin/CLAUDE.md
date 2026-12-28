@@ -10,7 +10,8 @@ This fork of Rhizomatica/mercury exists only to build Mercury as a plugin for So
   don't move or undo them without asking the maintainer. A fix the plugin needs in upstream code belongs in a PR to
   Rhizomatica/mercury. If one must be carried here meanwhile, keep it small and add it to that list.
 - Upstream's branch is `mercuryv2`, and the fork's is `feat/solo-plugin`. To follow upstream, see README.md, "Follow
-  upstream". The commit the plugin is built from is named on the front page and in CHANGELOG.md: change both together.
+  upstream". The commit the plugin is built from is in `Makefile` (`UPSTREAM_COMMIT`), on the front page and in
+  CHANGELOG.md: change all three together.
 - The protocol ID `mercury` and the mode IDs in `mercury_ids.h` are fixed: Solo's settings and its plugin registry
   (`docs/plugin-registry.md` in Solo) depend on them. The display name can change.
 - Solo unloads the plugin with `dlclose()`, so every thread Mercury starts must be gone when `destroy` returns.

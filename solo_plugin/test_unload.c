@@ -150,6 +150,16 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    /* "Mercury <version> <full commit>", then "+" if the fork changed upstream's code. */
+    const char *up = vt->upstream ? vt->upstream : "";
+    char want[64];
+    snprintf(want, sizeof(want), "Mercury %s ", vt->version);
+    const size_t head = strlen(want);
+    const size_t commit = strncmp(up, want, head) == 0 ? strspn(up + head, "0123456789abcdef") : 0;
+    printf("upstream: %s\n", up);
+    check(commit == 40 && (!up[head + commit] || !strcmp(up + head + commit, "+")),
+          "the plugin says which Mercury it was built from");
+
     const size_t size = vt->state_size();
     SoloProtocolHost host;
     memset(&host, 0, sizeof(host));
