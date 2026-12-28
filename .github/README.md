@@ -19,17 +19,18 @@ On the air it is Mercury: the plugin runs Mercury's own engine, built from the s
 
 ## Which Mercury it talks to
 
-The plugin is built from upstream's `mercuryv2` branch at `3a1b4471`, 236 commits after Mercury 1.9.28.
+The plugin is built from upstream's 1.9.29 release (`43e752c6`).
 
 | The other station runs | Does it connect? |
 |---|---|
-| This plugin, or Mercury 1.9.28 | Yes |
+| This plugin, or Mercury 1.9.28 or 1.9.29 | Yes |
 | Mercury 1.9.20 | Don't: the two connect, but the transfer fails |
 | Any other version before 1.9.28 | No. Mercury 1.9.28 changed how stations connect |
 
-Upstream's [1.9.28 release notes](../docs/RELEASE-1.9.28.md) explain why. The plugin has been tested against an
-unmodified Mercury 1.9.28, each calling the other, over simulated audio without noise. It hasn't been tested against
-one on the air.
+Upstream's [1.9.28 release notes](../docs/RELEASE-1.9.28.md) explain why, and the
+[1.9.29 ones](../docs/RELEASE-1.9.29.md) list what each version connects to. The plugin has been tested against
+unmodified Mercury 1.9.28 and 1.9.29, each calling the other, over simulated audio. It hasn't been tested against one on
+the air.
 
 ## About Mercury
 

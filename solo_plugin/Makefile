@@ -36,7 +36,7 @@ PLUGIN_VERSION := 0.2.0
 # upstream (`make check` compares it with git and with the pages that name it).
 # The plugin gives it to Solo, with "+" after it because the fork changes some of
 # upstream's files. The "+" goes only if git shows they are all as upstream has them.
-UPSTREAM_COMMIT  := 3a1b44711961a5b2366de975e640837fffe4bb95
+UPSTREAM_COMMIT  := 43e752c6ff27018eda6687984cc3424a59e442b1
 UPSTREAM_CHANGED := $(shell git -C $(ROOT) diff --quiet $(UPSTREAM_COMMIT) -- . ':!solo_plugin' ':!.github' 2>/dev/null || echo +)
 
 # Solo's ABI headers: the copies in solo_abi/, or those of a Solo checkout.
@@ -143,6 +143,7 @@ PROTO_CORE_SRCS := \
 	$(ROOT)/common/crc6.c \
 	$(ROOT)/common/hermes_log.c \
 	$(ROOT)/common/virtual_clock.c \
+	$(ROOT)/common/audio_rt.c \
 	$(ROOT)/common/chan.c \
 	$(ROOT)/common/queue.c \
 	$(ROOT)/common/mercury_engine.c \

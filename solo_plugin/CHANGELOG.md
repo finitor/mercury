@@ -4,8 +4,13 @@ These are the plugin's own versions. Solo shows the version of the Mercury it wa
 
 ## Unreleased
 
+Built from upstream's 1.9.29 release (`43e752c6`).
+
 It still loads in Solo 0.5.0 or later; the descriptions and the Mercury commit need a Solo newer than 0.17.0.
 
+- Upstream's changes from 19 to 23 December: a session at 500 Hz keeps its control frames within 500 Hz, false frames are
+  rejected more reliably, replies keep their slot after a partly heard round, and hang-ups and aborts have fixes.
+  `docs/RELEASE-1.9.29.md` has the whole list, most of which 0.2.0 already had. Sessions still work with 1.9.28.
 - Mercury describes itself and its 19 modes, for the bubble Solo shows when someone taps a mode's name or the
   protocol's: how each mode's signal is built, its code, where it sits on the ladders, and its figures. The OFDM modes'
   geometry comes from codec2's mode table; payloads, frame lengths and the measured thresholds from `docs/MODES.md`.
@@ -13,12 +18,22 @@ It still loads in Solo 0.5.0 or later; the descriptions and the Mercury commit n
 - The MDL manifest, `mercury_mdl.json`, is gone: Solo no longer reads one, and it described only three of the modes.
   `make install` deletes the copy an older bundle left in the plugin folder. `solo_abi/` is refreshed from Solo.
 - Solo's About page and **Settings → Plugins** say which Mercury the plugin was built from, with its commit: "built from
-  Mercury 1.9.28 3a1b4471+". The `+` means this fork changes some of that code (README.md, "Changes to upstream's
+  Mercury 1.9.29 43e752c6+". The `+` means this fork changes some of that code (README.md, "Changes to upstream's
   files"). `make check` fails if the commit isn't the one the fork is merged up to.
 
-Tested on macOS (Apple Silicon): `make check`; in Solo's demo mode, all 19 modes and the protocol answer with every
-paragraph and figure, and an unknown mode is refused. Not tested: a session, since the plugin's sending and receiving
-are unchanged, and the bubble itself on a page with a Mercury session.
+Tested on macOS (Apple Silicon):
+
+- `make check`, and a cross-build for Windows.
+- Upstream's 84 unit tests, on the merged code.
+- `solo-plugin-check`, with 20 of 20 frames in each of its three modes.
+- Over simulated audio, sessions at 500, 2300 and 2750 Hz with 600 bytes each way and a hang-up, each side calling the
+  other: between two Solo stations, with plugin 0.2.0 at the other end, and with unmodified standalone Mercury 1.9.28 and
+  1.9.29. The 2300 Hz ones with 1.9.29 had a little noise, the others none.
+- The descriptions, before the move to 1.9.29: in Solo's demo mode, all 19 modes and the protocol answer with every
+  paragraph and figure, and an unknown mode is refused.
+
+Not tested: sessions on Linux, Windows or an Intel Mac, broadcasts, the bubble itself on a page with a Mercury session,
+and anything on the air.
 
 ## 0.2.0 (2026-12-22)
 
