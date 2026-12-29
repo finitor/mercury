@@ -20,6 +20,8 @@ It still loads in Solo 0.5.0 or later; the descriptions and the Mercury commit n
 - Solo's About page and **Settings → Plugins** say which Mercury the plugin was built from, with its commit: "built from
   Mercury 1.9.29 43e752c6+". The `+` means this fork changes some of that code (README.md, "Changes to upstream's
   files"). `make check` fails if the commit isn't the one the fork is merged up to.
+- `make web` builds a package for Solo on an iPhone: Mercury as WebAssembly, with no change to its source (README.md,
+  "Build for Solo on an iPhone"). Experimental, as that part of Solo is.
 
 Tested on macOS (Apple Silicon):
 
@@ -31,6 +33,10 @@ Tested on macOS (Apple Silicon):
   1.9.29. The 2300 Hz ones with 1.9.29 had a little noise, the others none.
 - The descriptions, before the move to 1.9.29: in Solo's demo mode, all 19 modes and the protocol answer with every
   paragraph and figure, and an unknown mode is refused.
+- `make web` from clean, and two sessions with its file in Solo on the iPhone simulator, with a Mac that has the plugin as a
+  library: one called from each end, 1000 bytes one way and 600 back, all exact. An earlier build of the same Mercury had six
+  such sessions on an iPhone 16 Pro (iOS 27.3.1), four with the phone locked, also all exact. Both over Solo's internet link,
+  not a radio.
 
 Not tested: sessions on Linux, Windows or an Intel Mac, broadcasts, the bubble itself on a page with a Mercury session,
 and anything on the air.

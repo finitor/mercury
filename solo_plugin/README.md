@@ -56,6 +56,44 @@ system:
 
 The bundle is then `solo_plugin/build-w64/mercury`. It needs only Windows' own DLLs.
 
+## Build for Solo on an iPhone
+
+An iPhone app can't load a library it didn't come with, so there Solo takes Mercury as a file, `mercury.solomodem`: Mercury
+and the plugin compiled to WebAssembly, which Solo runs in a hidden web page. Mercury's source is the same as in the other builds.
+This is experimental, and only a Solo app built with `tools/build_ios.sh --web-modems` takes the file. Solo's
+`docs/web-modem-packages.md` describes such files, and `docs/web-modems.md` how Solo runs them.
+
+You need:
+
+- [Emscripten](https://emscripten.org/docs/getting_started/downloads.html) on the `PATH` (`source emsdk_env.sh` does that).
+  Tried with 7.0.5. It brings Node, which the build uses too.
+- Python 3 and GNU make.
+- A Solo checkout that has `tools/web-modem/`. The file is made with its `build.py`.
+
+Then:
+
+    make -C solo_plugin web SOLO_DIR=/path/to/solo -j4
+
+This compiles into `solo_plugin/build-web`, apart from the other builds, joins the two licences into one file, and has
+`build.py` link and pack it all. `build.py` also starts the result once in Node, to ask it for its name, version and modes, so a
+Mercury that doesn't start fails here and not on the phone. The file is `solo_plugin/build-web/mercury.solomodem`, about 2.7 MB.
+As with the other builds, run `make -C solo_plugin clean` first after a merge or a change to a `.h` file.
+
+These are set in `Makefile`:
+
+| Variable | Value | Why |
+|---|---|---|
+| `WEB_MEMORY_MB` | 384 | All the memory Mercury ever gets, since a build with threads can't ask for more later. 256 was too little for a session |
+| `WEB_THREADS` | 16 | The most threads it can have at once. If Mercury comes to need more, raise it |
+| `WEB_MUTEX` | One definition | Emscripten's C library lacks `PTHREAD_RECURSIVE_MUTEX_INITIALIZER`, which Mercury uses |
+| `WEB_AUTHOR` | Who gives the file out | Solo shows it before it adds the modem. Give your own if you do: `make ... WEB_AUTHOR="Your name"` |
+
+To use it, send the file to the iPhone, by AirDrop or a message, tap it in the Files app, and tap **Add**. Then switch MercuryV2
+on under **Settings → Plugins**, save, and start the modem again.
+
+Solo also shows where the source is: this fork, at the commit you built from. That is how people get the source, as the GPL
+requires, so before you give the file to anyone, build it from a commit that is pushed, with nothing uncommitted.
+
 ## Test
 
     make -C solo_plugin check
