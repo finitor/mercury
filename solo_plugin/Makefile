@@ -17,6 +17,8 @@
 #   make -C solo_plugin bundle  (build only, copy nothing)
 #   make -C solo_plugin check   (build, then test_events.c, and load, init/destroy twice, unload: test_unload.c)
 #   make -C solo_plugin tests   (build check's programs, run nothing)
+#   make -C solo_plugin web SOLO_DIR=<Solo checkout>
+#                               (build-web/mercury.solomodem, for Solo on an iPhone: README.md, "Build for Solo on an iPhone")
 #   make -C solo_plugin clean   (add OS=Windows_NT for build-w64)
 #
 # Windows (x64) uses MinGW-w64, as Mercury itself does: its threads are POSIX ones,
@@ -64,6 +66,7 @@ GIT_HASH  := $(shell git -C $(ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo
 
 BASE_CFLAGS = -Wall -O2 -std=gnu11 -pthread -D_GNU_SOURCE $(PIC_CFLAGS) -fvisibility=hidden \
                -DGIT_HASH=\"$(GIT_HASH)\" \
+               $(WEB_CFLAGS) \
                -DMERCURY_UPSTREAM_COMMIT=\"$(UPSTREAM_COMMIT)$(UPSTREAM_CHANGED)\" \
                -I$(SOLO_INC) \
                -I$(ROOT) \
@@ -229,7 +232,7 @@ else
   PROTO_LIB := $(BUNDLE_DIR)/libmercury_protocol.so
 endif
 
-.PHONY: all bundle install clean check tests check-solo-headers check-upstream print-version
+.PHONY: all bundle install web web-objects clean check tests check-solo-headers check-upstream print-version
 
 all: install
 
@@ -250,6 +253,26 @@ else
 	@rm -f "$(PLUGIN_DIR)/mercury/mercury_mdl.json"  # the manifest older bundles had; Solo no longer reads one
 	@echo "  -> $(PLUGIN_DIR)/mercury"
 endif
+
+# Mercury as WebAssembly, with Emscripten on the PATH. What these are for: README.md, "Build for Solo on an iPhone".
+WEB_THREADS   := 16
+WEB_MEMORY_MB := 384
+# Who gives the package out, which Solo shows the operator.
+WEB_AUTHOR    ?= finitor (Mercury by Rhizomatica)
+WEB_MUTEX     := '-DPTHREAD_RECURSIVE_MUTEX_INITIALIZER={{{PTHREAD_MUTEX_RECURSIVE}}}'
+
+web-objects: check-solo-headers $(sort $(PHY_OBJS) $(PROTO_OBJS))
+
+web:
+	@test -f "$(SOLO_DIR)/tools/web-modem/build.py" || { \
+		echo "ERROR: make web needs SOLO_DIR, a Solo checkout with tools/web-modem/"; exit 1; }
+	$(MAKE) web-objects CC=emcc BUILD_DIR=build-web "WEB_CFLAGS=$(WEB_MUTEX)"
+	cat $(ROOT)/LICENSE $(ROOT)/LICENSE-freedv > build-web/LICENSE
+	python3 "$(SOLO_DIR)/tools/web-modem/build.py" --out build-web/mercury.solomodem \
+		--license build-web/LICENSE --author "$(WEB_AUTHOR)" \
+		--source https://github.com/finitor/mercury/tree/$(GIT_HASH) \
+		--threads $(WEB_THREADS) --memory-mb $(WEB_MEMORY_MB) -- \
+		$(patsubst $(OBJ_DIR)/%,build-web/obj/%,$(sort $(PHY_OBJS) $(PROTO_OBJS)))
 
 check-solo-headers:
 	@test -f "$(SOLO_INC)/solo/phy_plugin.h" || { \
@@ -336,4 +359,4 @@ check-upstream:
 		echo "ERROR: UPSTREAM_COMMIT is $$short, but the fork is merged up to $$base"; exit 1; }
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) build-web
